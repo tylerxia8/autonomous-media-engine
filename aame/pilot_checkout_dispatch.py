@@ -8,49 +8,11 @@ Keep the database and request data private, outside the repository.
 """
 from contextlib import closing
 from urllib.parse import parse_qsl
-import json
 import re
 import time
 
-from .pilot_checkout_binding import _open as _binding_open, _descriptor, _read
+from .pilot_checkout_binding import _open, _descriptor, _read, _read_claim
 from .pilot_preflight import _canonical, _digest, _ref
-
-
-def _open(database):
-    con = _binding_open(database)
-    try:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS pilot_checkout_dispatch (
-                order_ref TEXT PRIMARY KEY,
-                payload TEXT NOT NULL,
-                digest TEXT NOT NULL,
-                session_origin TEXT,
-                UNIQUE(session_origin)
-            )""")
-        con.commit()
-    except BaseException:
-        con.close()
-        raise
-    return con
-
-
-def _read_claim(con, order_ref, current):
-    row = con.execute(
-        "SELECT payload,digest,session_origin FROM pilot_checkout_dispatch WHERE order_ref=?",
-        (order_ref,)).fetchone()
-    if row is None:
-        raise ValueError("no durable dispatch claim")
-    payload, digest, origin = row
-    if digest != _digest(payload):
-        raise ValueError("dispatch claim corrupted")
-    record = json.loads(payload)
-    if (record["binding_sha256"] != current["descriptor_sha256"]
-            or record["attempt_ref"] != current["attempt_ref"]):
-        raise ValueError("dispatch binding changed")
-    return {"request": record, "request_sha256": digest,
-            "session_origin": origin, "claimed": False,
-            "live_enabled": False, "checkout_authorized": False,
-            "fulfillment_authorized": False, "cash_verified": False}
 
 
 def claim_request(database, order_ref, *, account_ref, live, api_version, body):
