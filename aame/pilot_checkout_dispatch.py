@@ -13,13 +13,21 @@ import time
 
 from .pilot_checkout_binding import _open, _descriptor, _read, _read_claim
 from .pilot_preflight import _canonical, _digest, _ref
+from .pilot_approval_evidence import (
+    _open as _approval_open, _read as _read_approval,
+    _assert_not_held, _assert_current,
+)
 
 
 def claim_request(database, order_ref, *, account_ref, live, api_version, body):
     """Persist exact form-encoded POST body before a possible first dispatch.
 
     Only the first successful claimant receives claimed=True. This is a
-    local uniqueness result, not authorization. No retry is allowed here,
+    local uniqueness result, not authorization. A first claim requires current
+    local exact-plan approval in the same write transaction. Existing claims
+    remain reconciliation-only even after a cancellation. STOP, budget, rights,
+    authenticated authority and the external dispatch boundary remain ungated.
+    No retry is allowed here,
     even within Stripe's retention window; unknown outcomes stay held.
     """
     if not isinstance(api_version, str) or not re.fullmatch(
@@ -32,6 +40,10 @@ def claim_request(database, order_ref, *, account_ref, live, api_version, body):
     fields = dict(pairs)
     if len(fields) != len(pairs):
         raise ValueError("duplicate form field")
+    # Initialize approval tables before taking the shared write lock. Never
+    # call a schema initializer or open another connection inside that lock.
+    with closing(_approval_open(database)):
+        pass
     descriptor = _descriptor(database, order_ref, account_ref, live)
     with closing(_open(database)) as con, con:
         con.execute("BEGIN IMMEDIATE")
@@ -67,12 +79,24 @@ def claim_request(database, order_ref, *, account_ref, live, api_version, body):
             result = _read_claim(con, order_ref, current)
             stored = dict(result["request"])
             stored.pop("first_claim_unix")
+            # Existing claims are reconciliation-only, including legacy rows.
+            stored.pop("approval_sha256", None)
             if stored != stable:
                 raise ValueError("exact checkout request changed")
             return result
         if current["session_id"] is not None or current["intent_id"] is not None:
             raise ValueError("preexisting provider binding requires manual reconciliation")
-        payload = _canonical(dict(stable, first_claim_unix=int(time.time())))
+        # The first claim and local approval/cancellation check share the
+        # write transaction. _assert_current may commit an observed expiry;
+        # no financial or dispatch writes may precede that check.
+        _assert_not_held(con, order_ref)
+        approval, approval_digest, revoked = _read_approval(con, order_ref)
+        if revoked is not None or approval["plan_sha256"] != descriptor["plan_sha256"]:
+            raise ValueError("approval revoked or plan mismatch")
+        now = int(time.time())
+        _assert_current(con, approval, now)
+        payload = _canonical(dict(stable, first_claim_unix=now,
+                                  approval_sha256=approval_digest))
         con.execute("INSERT INTO pilot_checkout_dispatch VALUES (?,?,?,NULL)",
                     (order_ref, payload, _digest(payload)))
         return dict(_read_claim(con, order_ref, current), claimed=True)

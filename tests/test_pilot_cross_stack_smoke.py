@@ -13,7 +13,7 @@ class PilotCrossStackSmokeTests(unittest.TestCase):
     def test_exact_order_origin_capture_and_payout_remain_non_authoritative(self):
         import time
         dispatch = dispatch_fixture.CheckoutDispatchTests()
-        dispatch.setUp()
+        dispatch.setUp(approved=False)
         self.addCleanup(dispatch.doCleanups)
         payout = payout_fixture.PayoutBatchTests()
         payout.setUp()

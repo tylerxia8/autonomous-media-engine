@@ -3,11 +3,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from urllib.parse import urlencode
 
 from aame.pilot_preflight import _open, _canonical, _digest
 from aame.pilot_checkout_binding import reserve_binding, bind_session
+from aame.pilot_approval_evidence import record_approval
 from aame.pilot_checkout_dispatch import claim_request, record_origin
 
 
@@ -24,6 +26,10 @@ class PilotCheckoutBindingTests(unittest.TestCase):
             with closing(_open(self.db)) as con, con:
                 con.execute("INSERT INTO pilot_preflight VALUES(?,?,?)",
                             (ref, payload, _digest(payload)))
+            now = int(time.time())
+            record_approval(self.db, ref, plan_sha256=_digest(payload),
+                            evidence_ref="proof_" + ref, approver_ref="fixture_customer",
+                            approved_at=now, expires_at=now + 600)
 
     def reserve(self, ref="order-a", account="fixture-account", live=False):
         return reserve_binding(self.db, ref, account_ref=account, live=live)
