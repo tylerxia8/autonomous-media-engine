@@ -1,0 +1,104 @@
+"""Synthetic local checkout dispatch tests; no provider calls."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+import tempfile
+import unittest
+from urllib.parse import urlencode
+
+from aame.pilot_preflight import _open, _canonical, _digest
+from aame.pilot_checkout_binding import reserve_binding
+from aame.pilot_checkout_dispatch import claim_request, record_origin, require_origin
+
+
+class CheckoutDispatchTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.db = Path(scratch.name) / "private.sqlite"
+        plan = {"schema": 1, "order_ref": "order", "currency": "usd",
+                "amount_cents": 7500, "count": 3,
+                "windows": [[0, 20000], [20000, 40000], [40000, 60000]]}
+        payload = _canonical(plan)
+        with closing(_open(self.db)) as con, con:
+            con.execute("INSERT INTO pilot_preflight VALUES (?,?,?)",
+                        ("order", payload, _digest(payload)))
+        self.binding = reserve_binding(self.db, "order", account_ref="fixture", live=False)
+        self.fields = {
+            "mode": "payment",
+            "client_reference_id": "order",
+            "metadata[aame_plan_sha256]": self.binding["descriptor"]["plan_sha256"],
+            "metadata[aame_attempt_ref]": self.binding["attempt_ref"],
+            "line_items[0][price_data][currency]": "usd",
+            "line_items[0][price_data][unit_amount]": "7500",
+            "line_items[0][quantity]": "1",
+            "line_items[0][price_data][product_data][name]": "Synthetic pilot",
+            "success_url": "https://example.invalid/success",
+            "cancel_url": "https://example.invalid/cancel",
+        }
+
+    def claim(self, **overrides):
+        args = dict(account_ref="fixture", live=False,
+                    api_version="2025-02-24.acacia", body=urlencode(self.fields))
+        args.update(overrides)
+        return claim_request(self.db, "order", **args)
+
+    def origin(self, digest, session_id="cs_fixture"):
+        return record_origin(self.db, "order", account_ref="fixture",
+                             live=False, request_sha256=digest, session_id=session_id)
+
+    def require(self, session_id):
+        return require_origin(self.db, "order", account_ref="fixture",
+                              live=False, session_id=session_id)
+
+    def test_concurrent_and_restart_only_one_claim(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rows = list(pool.map(lambda _: self.claim(), range(8)))
+        self.assertEqual(sum(row["claimed"] for row in rows), 1)
+        self.assertEqual(len({row["request_sha256"] for row in rows}), 1)
+        self.assertEqual(len({row["request"]["first_claim_unix"] for row in rows}), 1)
+        self.assertFalse(self.claim()["claimed"])
+        for flag in ("live_enabled", "checkout_authorized",
+                     "fulfillment_authorized", "cash_verified"):
+            self.assertIs(rows[0][flag], False)
+
+    def test_timeout_no_replay_or_metadata_recovery(self):
+        self.claim()
+        self.assertFalse(self.claim()["claimed"])
+        with self.assertRaises(ValueError):
+            self.require("cs_guessed")
+
+    def test_exact_request_cannot_change(self):
+        self.claim()
+        changed = dict(self.fields, success_url="https://example.invalid/other")
+        for args in (dict(body=urlencode(changed)),
+                     dict(api_version="2025-03-31.basil"),
+                     dict(account_ref="other"), dict(live=True)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.claim(**args)
+
+    def test_wrong_amount_duplicate_and_extra_fields(self):
+        for fields in (dict(self.fields, **{"line_items[0][price_data][unit_amount]": "2500"}),
+                       dict(self.fields, customer_email="fixture@example.invalid")):
+            with self.assertRaises(ValueError):
+                self.claim(body=urlencode(fields))
+        with self.assertRaises(ValueError):
+            self.claim(body=urlencode(self.fields) + "&mode=payment")
+        self.assertTrue(self.claim()["claimed"])
+
+    def test_origin_requires_exact_claim_and_is_immutable(self):
+        with self.assertRaises(ValueError):
+            self.origin("missing")
+        claimed = self.claim()
+        digest = claimed["request_sha256"]
+        with self.assertRaises(ValueError):
+            self.origin("wrong")
+        with self.assertRaises(ValueError):
+            self.origin(digest, "pi_not_session")
+        self.assertEqual(self.origin(digest), self.origin(digest))
+        self.assertEqual(self.require("cs_fixture")["session_origin"], "cs_fixture")
+        with self.assertRaises(ValueError):
+            self.origin(digest, "cs_second")
+        with self.assertRaises(ValueError):
+            self.require("cs_second")
+        self.assertFalse(self.claim()["claimed"])
