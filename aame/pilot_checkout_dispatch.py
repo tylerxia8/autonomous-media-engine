@@ -76,6 +76,8 @@ def claim_request(database, order_ref, *, account_ref, live, api_version, body):
         current = _read(con, order_ref, descriptor)
         required = {
             "mode": "payment",
+            "adaptive_pricing[enabled]": "false",
+            "payment_method_types[0]": "card",
             "client_reference_id": order_ref,
             "metadata[aame_plan_sha256]": descriptor["plan_sha256"],
             "metadata[aame_attempt_ref]": current["attempt_ref"],
