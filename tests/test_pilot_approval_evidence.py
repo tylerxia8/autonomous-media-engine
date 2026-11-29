@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from aame.pilot_preflight import _open, _canonical, _digest
 from aame.pilot_approval_evidence import (
-    record_approval, read_current_approval, revoke_approval,
+    record_approval, read_current_approval, revoke_approval, hold_order,
 )
 
 
@@ -88,3 +88,68 @@ class ApprovalEvidenceTests(unittest.TestCase):
             read_current_approval(self.database, "order_1")
         with self.assertRaises(ValueError):
             self.record()
+
+    def test_cancel_before_plan_or_approval_survives_replay(self):
+        held = hold_order(self.database, "order_2", cancellation_ref="cancel_1")
+        self.assertFalse(held["authentication_verified"])
+        self.assertFalse(held["checkout_authorized"])
+        second = self.put_plan(dict(self.plan, order_ref="order_2"))
+        self.now.return_value = 101
+        self.assertEqual(held, hold_order(
+            self.database, "order_2", cancellation_ref="cancel_2"))
+        with self.assertRaises(ValueError):
+            self.record(order_ref="order_2", plan_sha256=second)
+        with self.assertRaises(ValueError):
+            read_current_approval(self.database, "order_2")
+
+    def test_observed_expiry_persists_across_clock_rollback(self):
+        self.record()
+        self.now.return_value = 120
+        with self.assertRaises(ValueError):
+            read_current_approval(self.database, "order_1")
+        self.now.return_value = 100
+        with self.assertRaises(ValueError):
+            self.record()
+        with self.assertRaises(ValueError):
+            read_current_approval(self.database, "order_1")
+
+    def test_time_sampled_after_write_lock(self):
+        from aame import pilot_approval_evidence as approval
+        original = approval._open
+        clock = self.now
+
+        class DelayedLock:
+            def __init__(self, con):
+                self.con = con
+
+            def __enter__(self):
+                self.con.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.con.__exit__(*args)
+
+            def close(self):
+                self.con.close()
+
+            def execute(self, sql, *args):
+                result = self.con.execute(sql, *args)
+                if sql == "BEGIN IMMEDIATE":
+                    clock.return_value = 120
+                return result
+
+        with patch.object(approval, "_open",
+                          side_effect=lambda db: DelayedLock(original(db))):
+            with self.assertRaises(ValueError):
+                self.record()
+        self.now.return_value = 100
+        with self.assertRaises(ValueError):
+            read_current_approval(self.database, "order_1")
+
+    def test_cancel_after_approval_blocks_current_read(self):
+        self.record()
+        hold_order(self.database, "order_1", cancellation_ref="cancel_1")
+        with self.assertRaises(ValueError):
+            self.record()
+        with self.assertRaises(ValueError):
+            read_current_approval(self.database, "order_1")
