@@ -1,6 +1,7 @@
 """Synthetic local checkout dispatch tests; no provider calls."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import time
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from aame.finance import FinanceLedger, FinanceError
 from aame.pilot_preflight import _open, _canonical, _digest
 from aame.pilot_checkout_binding import reserve_binding
 from aame.pilot_approval_evidence import record_approval, hold_order, revoke_approval
@@ -19,6 +21,7 @@ class CheckoutDispatchTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.db = Path(scratch.name) / "private.sqlite"
+        self.ledger = FinanceLedger(self.db, launch_at=datetime(2000, 1, 1, tzinfo=timezone.utc))
         plan = {"schema": 1, "order_ref": "order", "currency": "usd",
                 "amount_cents": 7500, "count": 3,
                 "windows": [[0, 20000], [20000, 40000], [40000, 60000]]}
@@ -86,7 +89,8 @@ class CheckoutDispatchTests(unittest.TestCase):
 
     def claim(self, **overrides):
         args = dict(account_ref="fixture", live=False,
-                    api_version="2025-02-24.acacia", body=urlencode(self.fields))
+                    api_version="2025-02-24.acacia", body=urlencode(self.fields),
+                    ledger=self.ledger, worst_case_cents=0)
         args.update(overrides)
         return claim_request(self.db, "order", **args)
 
@@ -109,6 +113,47 @@ class CheckoutDispatchTests(unittest.TestCase):
         for flag in ("live_enabled", "checkout_authorized",
                      "fulfillment_authorized", "cash_verified"):
             self.assertIs(rows[0][flag], False)
+
+    def test_cost_hold_and_claim_commit_together(self):
+        now = datetime.now(timezone.utc)
+        self.ledger.authorize_limits(initial_cents=5, first_week_cents=5,
+            monthly_cents=5, approval_ref="synthetic_owner", now=now)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rows = list(pool.map(lambda _: self.claim(worst_case_cents=5), range(8)))
+        self.assertEqual(sum(row["claimed"] for row in rows), 1)
+        self.assertEqual(self.ledger.report(now=now)["reserved_cents"], 5)
+        self.assertEqual(rows[0]["request"]["worst_case_cents"], 5)
+        self.assertFalse(self.claim(worst_case_cents=5)["claimed"])
+        with self.assertRaisesRegex(ValueError, "cost binding changed"):
+            self.claim(worst_case_cents=4)
+
+    def test_paid_denial_and_reused_hold_do_not_claim(self):
+        with self.assertRaises(FinanceError):
+            self.claim(worst_case_cents=1)
+        self.assert_no_claim()
+        key = "pilot-checkout:" + self.binding["attempt_ref"]
+        now = datetime.now(timezone.utc)
+        self.ledger.reserve(key, 0, now=now)
+        self.ledger.resolve(key, expense_cents=0, now=now, evidence="synthetic")
+        with self.assertRaisesRegex(FinanceError, "already exists"):
+            self.claim()
+        self.assert_no_claim()
+
+    def test_failed_insert_rolls_back_budget(self):
+        now = datetime.now(timezone.utc)
+        self.ledger.authorize_limits(initial_cents=5, first_week_cents=5,
+            monthly_cents=5, approval_ref="synthetic_owner", now=now)
+        with closing(_open(self.db)) as con, con:
+            con.execute("""CREATE TRIGGER reject_claim BEFORE INSERT ON pilot_checkout_dispatch
+                BEGIN SELECT RAISE(ABORT, 'synthetic insert failure'); END""")
+        import sqlite3
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic insert failure"):
+            self.claim(worst_case_cents=5)
+        self.assert_no_claim()
+        self.assertEqual(self.ledger.report(now=now)["reserved_cents"], 0)
+        with closing(_open(self.db)) as con, con:
+            con.execute("DROP TRIGGER reject_claim")
+        self.assertTrue(self.claim(worst_case_cents=5)["claimed"])
 
     def test_timeout_no_replay_or_metadata_recovery(self):
         self.claim()
