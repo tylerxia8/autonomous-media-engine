@@ -125,7 +125,12 @@ def record_approval(database, order_ref, *, plan_sha256, evidence_ref,
     """Record already-collected evidence, not a signature verifier.
 
     First record is immutable; no replacement or renewal on the same order.
-    Expired, revoked or changed evidence holds the order for reconciliation.
+    Call only after independently authenticating the customer, authority and
+    exact-plan approval; never route untrusted submissions here. A conflicting
+    current, same-plan approval durably holds the order for reconciliation.
+    Malformed, noncurrent or wrong-plan submissions are rejected, not adopted.
+    Trusted intake must separately hold any authenticated cancellation or
+    plan-change request. This journal cannot authenticate either.
     """
     for ref in (order_ref, evidence_ref, approver_ref):
         _opaque(ref)
@@ -149,9 +154,16 @@ def record_approval(database, order_ref, *, plan_sha256, evidence_ref,
             old, old_digest, revoked = _read(con, order_ref)
             if revoked is not None:
                 raise ValueError("approval revoked; hold")
-            _assert_current(con, old, int(time.time()))
+            now = int(time.time())
+            _assert_current(con, old, now)
             if old != record or old_digest != digest:
-                raise ValueError("approval changed; hold")
+                if not approved_at <= now < expires_at:
+                    raise ValueError("conflicting approval not current")
+                _hold(con, order_ref, "conflicting_approval", evidence_ref, now)
+                # Preserve the first immutable approval and persist the hold
+                # before rejecting. No financial writes occur in this method.
+                con.commit()
+                raise ValueError("approval changed; irreversible local hold")
         else:
             now = int(time.time())
             if not approved_at <= now < expires_at:
