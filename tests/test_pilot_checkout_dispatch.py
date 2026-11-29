@@ -3,16 +3,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 from aame.pilot_preflight import _open, _canonical, _digest
 from aame.pilot_checkout_binding import reserve_binding
+from aame.pilot_approval_evidence import record_approval, hold_order, revoke_approval
 from aame.pilot_checkout_dispatch import claim_request, record_origin, require_origin
 
 
 class CheckoutDispatchTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, approved=True):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.db = Path(scratch.name) / "private.sqlite"
@@ -24,6 +27,8 @@ class CheckoutDispatchTests(unittest.TestCase):
             con.execute("INSERT INTO pilot_preflight VALUES (?,?,?)",
                         ("order", payload, _digest(payload)))
         self.binding = reserve_binding(self.db, "order", account_ref="fixture", live=False)
+        if approved:
+            self.approval = self.approve()
         self.fields = {
             "mode": "payment",
             "adaptive_pricing[enabled]": "false",
@@ -38,6 +43,46 @@ class CheckoutDispatchTests(unittest.TestCase):
             "success_url": "https://example.invalid/success",
             "cancel_url": "https://example.invalid/cancel",
         }
+
+    def approve(self):
+        now = int(time.time())
+        return record_approval(self.db, "order",
+            plan_sha256=self.binding["descriptor"]["plan_sha256"],
+            evidence_ref="synthetic_proof", approver_ref="synthetic_customer",
+            approved_at=now, expires_at=now + 600)
+
+    def assert_no_claim(self):
+        with closing(_open(self.db)) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM pilot_checkout_dispatch").fetchone()[0], 0)
+
+    def test_missing_approval_cannot_claim(self):
+        self.setUp(approved=False)
+        with self.assertRaisesRegex(ValueError, "no customer approval"):
+            self.claim()
+        self.assert_no_claim()
+        self.approve()
+        self.assertTrue(self.claim()["claimed"])
+
+    def test_cancelled_before_first_claim(self):
+        hold_order(self.db, "order", cancellation_ref="synthetic_cancel")
+        with self.assertRaisesRegex(ValueError, "irreversible local approval hold"):
+            self.claim()
+        self.assert_no_claim()
+
+    def test_revoked_before_first_claim(self):
+        revoke_approval(self.db, "order", evidence_sha256=self.approval["evidence_sha256"])
+        with self.assertRaisesRegex(ValueError, "approval revoked"):
+            self.claim()
+        self.assert_no_claim()
+
+    def test_expired_first_claim_holds_even_after_clock_rollback(self):
+        with patch("aame.pilot_checkout_dispatch.time.time", return_value=self.approval["record"]["expires_at"]):
+            with self.assertRaisesRegex(ValueError, "approval expired"):
+                self.claim()
+        self.assert_no_claim()
+        with self.assertRaisesRegex(ValueError, "irreversible local approval hold"):
+            self.claim()
+        self.assert_no_claim()
 
     def claim(self, **overrides):
         args = dict(account_ref="fixture", live=False,
@@ -58,6 +103,7 @@ class CheckoutDispatchTests(unittest.TestCase):
             rows = list(pool.map(lambda _: self.claim(), range(8)))
         self.assertEqual(sum(row["claimed"] for row in rows), 1)
         self.assertEqual(len({row["request_sha256"] for row in rows}), 1)
+        self.assertEqual(rows[0]["request"]["approval_sha256"], self.approval["evidence_sha256"])
         self.assertEqual(len({row["request"]["first_claim_unix"] for row in rows}), 1)
         self.assertFalse(self.claim()["claimed"])
         for flag in ("live_enabled", "checkout_authorized",
