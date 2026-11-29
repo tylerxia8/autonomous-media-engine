@@ -56,6 +56,38 @@ class ApprovalEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.record(**change)
 
+    def test_conflicting_current_approval_persists_hold_and_first_record(self):
+        first = self.record()
+        self.now.return_value = 101
+        with self.assertRaisesRegex(ValueError, "irreversible local hold"):
+            self.record(evidence_ref="proof_conflict")
+        self.now.return_value = 100
+        with self.assertRaisesRegex(ValueError, "irreversible local approval hold"):
+            read_current_approval(self.database, "order_1")
+        with self.assertRaises(ValueError):
+            self.record()
+        with closing(_open(self.database)) as con:
+            row = con.execute(
+                "SELECT evidence_ref,digest FROM pilot_approval_evidence WHERE order_ref=?",
+                ("order_1",)).fetchone()
+            self.assertEqual(row, ("proof_1", first["evidence_sha256"]))
+            hold = con.execute(
+                "SELECT reason,evidence_ref,held_at FROM pilot_approval_hold WHERE order_ref=?",
+                ("order_1",)).fetchone()
+            self.assertEqual(hold, ("conflicting_approval", "proof_conflict", 101))
+        self.assertEqual(hold_order(
+            self.database, "order_1", cancellation_ref="later_cancel")["reason"],
+            "conflicting_approval")
+
+    def test_invalid_conflicts_do_not_replace_or_hold_current_approval(self):
+        first = self.record()
+        for change in (dict(plan_sha256="f"*64), dict(approved_at=101),
+                       dict(approved_at=80, expires_at=99),
+                       dict(evidence_ref="invalid ref")):
+            with self.assertRaises(ValueError):
+                self.record(**change)
+            self.assertEqual(first, read_current_approval(self.database, "order_1"))
+
     def test_timestamp_boundaries(self):
         for change in (dict(approved_at=101), dict(expires_at=100),
                        dict(approved_at=True), dict(expires_at=120.0)):
