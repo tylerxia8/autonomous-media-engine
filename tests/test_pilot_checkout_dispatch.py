@@ -26,6 +26,8 @@ class CheckoutDispatchTests(unittest.TestCase):
         self.binding = reserve_binding(self.db, "order", account_ref="fixture", live=False)
         self.fields = {
             "mode": "payment",
+            "adaptive_pricing[enabled]": "false",
+            "payment_method_types[0]": "card",
             "client_reference_id": "order",
             "metadata[aame_plan_sha256]": self.binding["descriptor"]["plan_sha256"],
             "metadata[aame_attempt_ref]": self.binding["attempt_ref"],
@@ -84,6 +86,17 @@ class CheckoutDispatchTests(unittest.TestCase):
                 self.claim(body=urlencode(fields))
         with self.assertRaises(ValueError):
             self.claim(body=urlencode(self.fields) + "&mode=payment")
+        self.assertTrue(self.claim()["claimed"])
+
+    def test_fixed_currency_and_card_only_are_explicit(self):
+        for field, bad in (("adaptive_pricing[enabled]", "true"),
+                           ("payment_method_types[0]", "us_bank_account")):
+            for changed in (dict(self.fields, **{field: bad}),
+                            {k: v for k, v in self.fields.items() if k != field}):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    self.claim(body=urlencode(changed))
+        with self.assertRaises(ValueError):
+            self.claim(body=urlencode(dict(self.fields, **{"payment_method_types[1]": "us_bank_account"})))
         self.assertTrue(self.claim()["claimed"])
 
     def test_origin_requires_exact_claim_and_is_immutable(self):
