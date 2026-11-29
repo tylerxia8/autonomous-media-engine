@@ -29,6 +29,12 @@ def _open(database):
             digest TEXT NOT NULL,
             revoked_at INTEGER
         )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS pilot_approval_hold (
+            order_ref TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            evidence_ref TEXT NOT NULL,
+            held_at INTEGER NOT NULL
+        )""")
         con.commit()
     except BaseException:
         con.close()
@@ -73,6 +79,47 @@ def _result(record, digest, revoked_at):
                 live_enabled=False)
 
 
+def _assert_not_held(con, order_ref):
+    if con.execute("SELECT 1 FROM pilot_approval_hold WHERE order_ref=?",
+                   (order_ref,)).fetchone():
+        raise ValueError("order has irreversible local approval hold")
+
+
+def _hold(con, order_ref, reason, evidence_ref, now):
+    con.execute("INSERT OR IGNORE INTO pilot_approval_hold VALUES (?,?,?,?)",
+                (order_ref, reason, evidence_ref, now))
+
+
+def _assert_current(con, record, now):
+    if now >= record["expires_at"]:
+        _hold(con, record["order_ref"], "expired", record["evidence_ref"], now)
+        # Persist the observed expiry even though the caller receives a rejection.
+        con.commit()
+        raise ValueError("approval expired; irreversible local hold")
+    if now < record["approved_at"]:
+        raise ValueError("approval not yet valid")
+
+
+def hold_order(database, order_ref, *, cancellation_ref):
+    """Record an already-collected cancellation, even before plan/approval.
+
+    The caller must authenticate cancellation and authority independently.
+    An acknowledged local hold cannot be removed or used as live authority.
+    """
+    _opaque(order_ref)
+    _opaque(cancellation_ref)
+    with closing(_open(database)) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        _hold(con, order_ref, "cancelled", cancellation_ref, int(time.time()))
+        row = con.execute(
+            "SELECT reason,evidence_ref,held_at FROM pilot_approval_hold WHERE order_ref=?",
+            (order_ref,)).fetchone()
+        return dict(order_ref=order_ref, reason=row[0], evidence_ref=row[1],
+                    held_at=row[2], authentication_verified=False,
+                    checkout_authorized=False, fulfillment_authorized=False,
+                    cash_verified=False, live_enabled=False)
+
+
 def record_approval(database, order_ref, *, plan_sha256, evidence_ref,
                     approver_ref, approved_at, expires_at):
     """Record already-collected evidence, not a signature verifier.
@@ -82,12 +129,12 @@ def record_approval(database, order_ref, *, plan_sha256, evidence_ref,
     """
     for ref in (order_ref, evidence_ref, approver_ref):
         _opaque(ref)
-    now = int(time.time())
     if (type(approved_at) is not int or type(expires_at) is not int
-            or not 0 < approved_at <= now < expires_at):
-        raise ValueError("approval timestamps invalid or expired")
+            or not 0 < approved_at < expires_at):
+        raise ValueError("approval timestamps invalid")
     with closing(_open(database)) as con, con:
         con.execute("BEGIN IMMEDIATE")
+        _assert_not_held(con, order_ref)
         if plan_sha256 != _plan_digest(con, order_ref):
             raise ValueError("approval plan mismatch")
         record = dict(order_ref=order_ref, plan_sha256=plan_sha256,
@@ -100,9 +147,15 @@ def record_approval(database, order_ref, *, plan_sha256, evidence_ref,
             (order_ref,)).fetchone()
         if existing:
             old, old_digest, revoked = _read(con, order_ref)
-            if old != record or old_digest != digest or revoked is not None:
-                raise ValueError("approval changed or revoked; hold")
+            if revoked is not None:
+                raise ValueError("approval revoked; hold")
+            _assert_current(con, old, int(time.time()))
+            if old != record or old_digest != digest:
+                raise ValueError("approval changed; hold")
         else:
+            now = int(time.time())
+            if not approved_at <= now < expires_at:
+                raise ValueError("approval timestamps invalid or expired")
             con.execute("INSERT INTO pilot_approval_evidence VALUES (?,?,?,?,NULL)",
                         (order_ref, evidence_ref, payload, digest))
         return _result(record, digest, None)
@@ -112,11 +165,12 @@ def read_current_approval(database, order_ref):
     """Inspect local evidence; external authority and revocation still required."""
     _opaque(order_ref)
     with closing(_open(database)) as con, con:
-        con.execute("BEGIN")
+        con.execute("BEGIN IMMEDIATE")
+        _assert_not_held(con, order_ref)
         record, digest, revoked = _read(con, order_ref)
-        now = int(time.time())
-        if revoked is not None or not record["approved_at"] <= now < record["expires_at"]:
-            raise ValueError("approval expired, revoked or not yet valid")
+        if revoked is not None:
+            raise ValueError("approval revoked")
+        _assert_current(con, record, int(time.time()))
         return _result(record, digest, revoked)
 
 
