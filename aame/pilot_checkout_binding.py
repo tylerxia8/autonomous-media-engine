@@ -31,6 +31,14 @@ def _open(database):
                 UNIQUE(account_ref,live,session_id),
                 UNIQUE(account_ref,live,intent_id)
             )""")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS pilot_checkout_dispatch (
+                order_ref TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                session_origin TEXT,
+                UNIQUE(session_origin)
+            )""")
         connection.commit()
     except BaseException:
         connection.close()
@@ -68,6 +76,25 @@ def _read(connection, order_ref, descriptor):
             "fulfillment_authorized": False, "cash_verified": False}
 
 
+def _read_claim(con, order_ref, current):
+    row = con.execute(
+        "SELECT payload,digest,session_origin FROM pilot_checkout_dispatch WHERE order_ref=?",
+        (order_ref,)).fetchone()
+    if row is None:
+        raise ValueError("no durable dispatch claim")
+    payload, digest, origin = row
+    if digest != _digest(payload):
+        raise ValueError("dispatch claim corrupted")
+    record = json.loads(payload)
+    if (record["binding_sha256"] != current["descriptor_sha256"]
+            or record["attempt_ref"] != current["attempt_ref"]):
+        raise ValueError("dispatch binding changed")
+    return {"request": record, "request_sha256": digest,
+            "session_origin": origin, "claimed": False,
+            "live_enabled": False, "checkout_authorized": False,
+            "fulfillment_authorized": False, "cash_verified": False}
+
+
 def reserve_binding(database, order_ref, *, account_ref, live):
     """Reserve one immutable local descriptor, idempotent across restarts.
 
@@ -91,7 +118,8 @@ def bind_session(database, order_ref, session, *, retrieved_account_ref, live):
     """Bind authenticated server-side session retrieval to a reserved descriptor.
 
     Caller must authenticate the transport and account independently. Metadata
-    must have been set by the merchant, not a buyer. This is only identity
+    must have been set by the merchant, not a buyer. An exact durable dispatch
+    response origin is required in the same transaction. This is only identity
     binding, NOT payment classification; fresh payment/refund/dispute evidence
     and a separate fulfillment claim are required. Never use webhook payloads,
     screenshots or redirects directly. No external call occurs here.
@@ -118,6 +146,11 @@ def bind_session(database, order_ref, session, *, retrieved_account_ref, live):
                 or type(session.get("amount_total")) is not int
                 or session["amount_total"] != descriptor["amount_cents"]):
             raise ValueError("session does not match reserved checkout descriptor")
+        # Do not adopt a metadata-matched object after an unknown POST outcome.
+        # The exact response origin must already exist in this write transaction.
+        claim = _read_claim(connection, order_ref, current)
+        if claim["session_origin"] != session_id or not session_id.startswith("cs_"):
+            raise ValueError("unverified checkout origin; hold")
         if current["session_id"] not in (None, session_id):
             raise ValueError("order already bound to another session")
         if current["intent_id"] is not None and intent not in (None, current["intent_id"]):
