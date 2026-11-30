@@ -304,6 +304,51 @@ class FinanceLedgerTest(unittest.TestCase):
         self.assertEqual(report["expenses_cents"], 50)
         self.assertEqual(report["reserved_cents"], 100)
 
+    def test_legacy_duplicate_allocations_hold_without_rewriting_history(self):
+        self.authorize()
+        for key in ("a", "b"):
+            self.ledger.reserve(key, 100, now=LAUNCH)
+        self.ledger.resolve("a", expense_cents=50, now=LAUNCH, evidence="allocation-a")
+        self.ledger.resolve("b", expense_cents=50, now=LAUNCH,
+                            evidence="allocation-b", paid=False)
+        self.ledger.record_event("receipt", "cash", 500, now=LAUNCH, evidence="bank-receipt")
+        # A historical directly paid row legitimately shares both evidence columns.
+        self.assertEqual(self.ledger.report(now=LAUNCH)["legacy_expense_allocation_conflict_count"], 0)
+        # Seed a pre-deduplication database, not a live provider event.
+        with self.ledger._write() as connection:
+            connection.execute("UPDATE reservations SET resolution_evidence = ? WHERE key = ?",
+                               ("allocation-a", "b"))
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        report = reopened.report(now=LAUNCH)
+        self.assertEqual(report["legacy_expense_allocation_conflict_count"], 1)
+        self.assertFalse(report["verified_cash_break_even"])
+        self.assertTrue(report["paid_work_frozen"])
+        self.assertEqual(report["expenses_cents"], 100)
+        self.assertEqual(report["cash_paid_cents"], 50)
+        for monthly in (5_000, 30_000):
+            with self.assertRaisesRegex(FinanceError, "historical expense allocation"):
+                reopened.authorize_limits(initial_cents=5_000, first_week_cents=3_000,
+                                          monthly_cents=monthly,
+                                          approval_ref=f"new-{monthly}", now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "historical expense allocation"):
+            reopened.reserve("blocked", 1, now=LAUNCH)
+        self.assertEqual(reopened.report(now=LAUNCH)["reserved_cents"], 0)
+
+    def test_legacy_accrual_reused_as_payment_holds(self):
+        self.authorize()
+        self.ledger.reserve("a", 100, now=LAUNCH)
+        self.ledger.resolve("a", expense_cents=50, now=LAUNCH,
+                            evidence="accrual", paid=False)
+        self.ledger.pay_expense("a", now=LAUNCH, evidence="payment")
+        with self.ledger._write() as connection:
+            connection.execute("UPDATE reservations SET payment_evidence = ? WHERE key = ?",
+                               ("accrual", "a"))
+        report = FinanceLedger(self.path, launch_at=LAUNCH).report(now=LAUNCH)
+        self.assertEqual(report["legacy_expense_allocation_conflict_count"], 1)
+        self.assertTrue(report["paid_work_frozen"])
+        self.assertFalse(report["verified_cash_break_even"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
