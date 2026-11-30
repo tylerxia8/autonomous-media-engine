@@ -110,3 +110,37 @@ class DeliveryReceiptTests(unittest.TestCase):
         with sqlite3.connect(self.db) as con:
             self.assertEqual(con.execute("SELECT count(*) FROM pilot_delivery_acceptance").fetchone()[0], 0)
         self.assertFalse(self.pilot.claim()["claimed"])
+
+    def test_claim_index_corruption_blocks_delivery_and_acceptance(self):
+        for column in ("capture_ref", "charge_id"):
+            with self.subTest(column=column):
+                with sqlite3.connect(self.db) as con:
+                    con.execute(f"UPDATE pilot_private_delivery SET {column}=? WHERE order_ref=?",
+                                ("synthetic_corrupt_index", "order"))
+                with self.assertRaisesRegex(ValueError, "corrupt private delivery claim"):
+                    self.pilot.claim()
+                with self.assertRaisesRegex(ValueError, "corrupt private delivery claim"):
+                    self.complete()
+                with sqlite3.connect(self.db) as con:
+                    self.assertEqual(con.execute("SELECT count(*) FROM pilot_delivery_receipts").fetchone()[0], 0)
+                    self.assertEqual(con.execute("SELECT count(*) FROM reservations WHERE key LIKE 'pilot-delivery:%'").fetchone()[0], 1)
+                    con.execute(f"UPDATE pilot_private_delivery SET {column}=? WHERE order_ref=?",
+                                (self.claim["record"][column], "order"))
+        receipt = self.complete()
+        for column in ("capture_ref", "charge_id"):
+            with self.subTest(column=column):
+                with sqlite3.connect(self.db) as con:
+                    con.execute(f"UPDATE pilot_private_delivery SET {column}=? WHERE order_ref=?",
+                                ("synthetic_corrupt_index", "order"))
+                with self.assertRaisesRegex(ValueError, "corrupt private delivery claim"):
+                    self.complete()
+                with self.assertRaisesRegex(ValueError, "corrupt private delivery claim"):
+                    self.accept(receipt)
+                with sqlite3.connect(self.db) as con:
+                    self.assertEqual(con.execute("SELECT count(*) FROM pilot_delivery_receipts").fetchone()[0], 1)
+                    self.assertEqual(con.execute("SELECT count(*) FROM pilot_delivery_acceptance").fetchone()[0], 0)
+                    self.assertEqual(con.execute("SELECT count(*) FROM reservations WHERE key LIKE 'pilot-delivery:%'").fetchone()[0], 1)
+                    con.execute(f"UPDATE pilot_private_delivery SET {column}=? WHERE order_ref=?",
+                                (self.claim["record"][column], "order"))
+        self.assertEqual(receipt, self.complete())
+        self.assertFalse(self.pilot.claim()["claimed"])
