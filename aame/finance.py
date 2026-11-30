@@ -83,6 +83,12 @@ class FinanceLedger:
                     evidence TEXT NOT NULL,
                     reverses TEXT REFERENCES financial_events(key)
                 );
+                CREATE TABLE IF NOT EXISTS earned_allocations (
+                    receipt_key TEXT PRIMARY KEY NOT NULL REFERENCES financial_events(key),
+                    order_ref TEXT UNIQUE NOT NULL,
+                    acceptance_evidence TEXT UNIQUE NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );
                 CREATE UNIQUE INDEX IF NOT EXISTS unique_settlement_evidence
                 ON financial_events(kind, evidence) WHERE kind IN ('cash', 'reversal');
             """)
@@ -156,6 +162,16 @@ class FinanceLedger:
         """).fetchone()
         conflicts = FinanceLedger._legacy_allocation_conflicts(connection)
         cash = events.get("cash", 0) - events.get("reversal", 0)
+        # Only an independently accepted, whole-receipt order allocation can
+        # contribute to expansion. Legacy receipts remain unclassified.
+        earned = connection.execute("""
+            SELECT COALESCE(SUM(f.cents - COALESCE((
+                SELECT SUM(r.cents) FROM financial_events r
+                WHERE r.kind = 'reversal' AND r.reverses = f.key
+            ), 0)), 0)
+            FROM earned_allocations a JOIN financial_events f ON f.key = a.receipt_key
+            WHERE f.kind = 'cash'
+        """).fetchone()[0]
         paid = costs["paid"]
         unpaid = costs["incurred"] - paid
         outstanding = costs["reserved"] + unpaid
@@ -163,6 +179,8 @@ class FinanceLedger:
             "estimated_cents": events.get("estimate", 0),
             "approved_cents": events.get("approval", 0),
             "received_cash_cents": cash,
+            "earned_cleared_cash_cents": earned,
+            "unclassified_cleared_cash_cents": cash - earned,
             "gross_received_cash_cents": events.get("cash", 0),
             "reversed_cash_cents": events.get("reversal", 0),
             "expenses_cents": costs["incurred"],
@@ -177,7 +195,7 @@ class FinanceLedger:
             "legacy_expense_allocation_conflict_count": conflicts,
             "verified_cash_break_even": (
                 not conflicts and not overruns["incidents"]
-                and cash > 0 and cash >= costs["incurred"]
+                and earned > 0 and earned >= costs["incurred"] + costs["reserved"]
             ),
         }
 
@@ -286,8 +304,12 @@ class FinanceLedger:
                 exposure = totals["expenses_cents"] + totals["reserved_cents"]
                 if exposure + cents > policy["initial_cents"]:
                     raise FinanceError("initial risk limit exceeded (cumulative spending cap)")
-            elif not totals["verified_cash_break_even"]:
-                raise FinanceError("expanded spending requires cash break-even")
+            elif (
+                not totals["verified_cash_break_even"]
+                or totals["earned_cleared_cash_cents"]
+                < totals["expenses_cents"] + totals["reserved_cents"] + cents
+            ):
+                raise FinanceError("expanded spending requires earned cash break-even and coverage")
             if timestamp < self.week_end:
                 week = self._week_exposure(connection, self.week_end)
                 if week + cents > policy["first_week_cents"]:
@@ -460,6 +482,44 @@ class FinanceLedger:
             """, (key, kind, cents, timestamp, evidence, reverses))
             self._handle_break_even_loss(connection, before)
 
+    def record_earned_allocation(self, receipt_key, *, order_ref, acceptance_evidence, now):
+        """Classify one whole cleared receipt after independently verified acceptance.
+
+        Trusted offline caller only: authenticate exact order/plan, delivery
+        acceptance, net bank allocation, and absence of outstanding refund
+        liability first. No shared receipt, partial allocation, or aggregation
+        is supported. This journal does not authenticate any evidence itself.
+        """
+        timestamp = self._time(now)
+        for ref in (receipt_key, order_ref, acceptance_evidence):
+            _reference(ref)
+        with self._write() as connection:
+            previous = connection.execute("""
+                SELECT order_ref, acceptance_evidence FROM earned_allocations
+                WHERE receipt_key = ?
+            """, (receipt_key,)).fetchone()
+            if previous is not None:
+                if tuple(previous) != (order_ref, acceptance_evidence):
+                    raise FinanceError("earned receipt already allocated with different evidence")
+                return
+            receipt = connection.execute("""
+                SELECT recorded_at, evidence FROM financial_events
+                WHERE key = ? AND kind = 'cash'
+            """, (receipt_key,)).fetchone()
+            if receipt is None or timestamp < receipt["recorded_at"]:
+                raise FinanceError("earned allocation requires a cleared receipt")
+            if acceptance_evidence == receipt["evidence"]:
+                raise FinanceError("bank evidence is not fulfillment acceptance")
+            if connection.execute("""
+                SELECT 1 FROM earned_allocations
+                WHERE order_ref = ? OR acceptance_evidence = ?
+            """, (order_ref, acceptance_evidence)).fetchone():
+                raise FinanceError("order or acceptance already allocated")
+            connection.execute("""
+                INSERT INTO earned_allocations VALUES (?, ?, ?, ?)
+            """, (receipt_key, order_ref, acceptance_evidence, timestamp))
+            self._update_risk(connection)
+
     @staticmethod
     def _check_reversal(connection, key, cents, timestamp):
         receipt = connection.execute("""
@@ -527,6 +587,8 @@ class FinanceLedger:
                 "peak_risk_cents": policy["peak_risk_cents"],
                 "paid_work_frozen": bool(
                     policy["frozen"] or self._legacy_allocation_conflicts(connection)
+                    or (policy["monthly_cents"] > INITIAL_CEILING
+                        and not self._totals(connection)["verified_cash_break_even"])
                 ),
                 "first_week_exposure_cents": self._week_exposure(connection, self.week_end),
                 "monthly_exposure_cents": self._month_exposure(connection, timestamp[:7]),
