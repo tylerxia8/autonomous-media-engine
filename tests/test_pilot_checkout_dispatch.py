@@ -155,6 +155,81 @@ class CheckoutDispatchTests(unittest.TestCase):
             con.execute("DROP TRIGGER reject_claim")
         self.assertTrue(self.claim(worst_case_cents=5)["claimed"])
 
+    def test_distinct_orders_compete_for_one_budget(self):
+        now = datetime.now(timezone.utc)
+        self.ledger.authorize_limits(initial_cents=5, first_week_cents=5,
+            monthly_cents=5, approval_ref="synthetic_owner", now=now)
+        other = "other_order"
+        plan = {"schema": 1, "order_ref": other, "currency": "usd",
+                "amount_cents": 7500, "count": 3,
+                "windows": [[0, 20000], [20000, 40000], [40000, 60000]]}
+        payload = _canonical(plan)
+        with closing(_open(self.db)) as con, con:
+            con.execute("INSERT INTO pilot_preflight VALUES (?,?,?)",
+                        (other, payload, _digest(payload)))
+        binding = reserve_binding(self.db, other, account_ref="fixture", live=False)
+        approved_at = int(time.time())
+        record_approval(self.db, other,
+            plan_sha256=binding["descriptor"]["plan_sha256"],
+            evidence_ref="synthetic_other_proof", approver_ref="synthetic_customer",
+            approved_at=approved_at, expires_at=approved_at + 600)
+        fields = dict(self.fields, **{
+            "client_reference_id": other,
+            "metadata[aame_plan_sha256]": binding["descriptor"]["plan_sha256"],
+            "metadata[aame_attempt_ref]": binding["attempt_ref"],
+        })
+
+        def attempt(order):
+            try:
+                result = (self.claim(worst_case_cents=5) if order == "order" else
+                    claim_request(self.db, other, account_ref="fixture", live=False,
+                        api_version="2025-02-24.acacia", body=urlencode(fields),
+                        ledger=self.ledger, worst_case_cents=5))
+                return order, result["claimed"]
+            except FinanceError as error:
+                self.assertIn("cumulative spending cap", str(error))
+                return order, False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = dict(pool.map(attempt, ("order", other)))
+        self.assertEqual(sum(results.values()), 1)
+        winner = next(order for order, claimed in results.items() if claimed)
+        expected_key = "pilot-checkout:" + (
+            self.binding if winner == "order" else binding)["attempt_ref"]
+        with closing(_open(self.db)) as con:
+            self.assertEqual([row[0] for row in con.execute(
+                "SELECT order_ref FROM pilot_checkout_dispatch")], [winner])
+            self.assertEqual([tuple(row) for row in con.execute(
+                "SELECT key, reserved_cents FROM reservations")], [(expected_key, 5)])
+        self.assertEqual(self.ledger.report(now=now)["reserved_cents"], 5)
+        # Cancellation after a claim is not proof that no external cost occurred.
+        hold_order(self.db, winner, cancellation_ref="synthetic_late_cancel")
+        self.assertEqual(self.ledger.report(now=now)["reserved_cents"], 5)
+        self.assertFalse(attempt(winner)[1])
+
+    def test_cancelled_or_expired_paid_claim_leaves_no_reservation(self):
+        for mode in ("cancelled", "expired"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                now = datetime.now(timezone.utc)
+                self.ledger.authorize_limits(initial_cents=5, first_week_cents=5,
+                    monthly_cents=5, approval_ref="synthetic_owner", now=now)
+                if mode == "cancelled":
+                    hold_order(self.db, "order", cancellation_ref="synthetic_cancel")
+                    with self.assertRaisesRegex(ValueError, "irreversible local approval hold"):
+                        self.claim(worst_case_cents=5)
+                else:
+                    with patch("aame.pilot_checkout_dispatch.time.time",
+                               return_value=self.approval["record"]["expires_at"]):
+                        with self.assertRaisesRegex(ValueError, "approval expired"):
+                            self.claim(worst_case_cents=5)
+                with self.assertRaisesRegex(ValueError, "irreversible local approval hold"):
+                    self.claim(worst_case_cents=5)
+                self.assert_no_claim()
+                with closing(_open(self.db)) as con:
+                    self.assertEqual(con.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
+                self.assertEqual(self.ledger.report(now=now)["reserved_cents"], 0)
+
     def test_timeout_no_replay_or_metadata_recovery(self):
         self.claim()
         self.assertFalse(self.claim()["claimed"])
