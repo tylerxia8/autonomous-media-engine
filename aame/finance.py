@@ -117,6 +117,25 @@ class FinanceLedger:
         return connection.execute("SELECT * FROM budget WHERE singleton = 1").fetchone()
 
     @staticmethod
+    def _legacy_allocation_conflicts(connection):
+        """Audit existing rows without guessing which historical entry is correct."""
+        return connection.execute("""
+            WITH allocations AS (
+                SELECT key AS reservation_key, resolution_evidence AS evidence
+                FROM reservations WHERE resolution_evidence IS NOT NULL
+                UNION
+                SELECT key, payment_evidence FROM reservations WHERE payment_evidence IS NOT NULL
+                UNION
+                SELECT reservation_key, evidence FROM expense_overruns
+            ), cross_reservation AS (
+                SELECT evidence FROM allocations GROUP BY evidence HAVING COUNT(*) > 1
+            )
+            SELECT (SELECT COUNT(*) FROM cross_reservation) +
+                (SELECT COUNT(*) FROM reservations WHERE resolved_as_paid = 0
+                    AND payment_evidence = resolution_evidence)
+        """).fetchone()[0]
+
+    @staticmethod
     def _totals(connection):
         events = {
             row["kind"]: row["amount"]
@@ -135,6 +154,7 @@ class FinanceLedger:
             SELECT COUNT(*) AS incidents, COALESCE(SUM(o.actual_cents - r.reserved_cents), 0) AS excess
             FROM expense_overruns o JOIN reservations r ON r.key = o.reservation_key
         """).fetchone()
+        conflicts = FinanceLedger._legacy_allocation_conflicts(connection)
         cash = events.get("cash", 0) - events.get("reversal", 0)
         paid = costs["paid"]
         unpaid = costs["incurred"] - paid
@@ -154,8 +174,10 @@ class FinanceLedger:
             "capital_at_risk_cents": max(0, paid + outstanding - cash),
             "unreviewed_overrun_count": overruns["incidents"],
             "overrun_excess_cents": overruns["excess"],
+            "legacy_expense_allocation_conflict_count": conflicts,
             "verified_cash_break_even": (
-                not overruns["incidents"] and cash > 0 and cash >= costs["incurred"]
+                not conflicts and not overruns["incidents"]
+                and cash > 0 and cash >= costs["incurred"]
             ),
         }
 
@@ -205,6 +227,8 @@ class FinanceLedger:
                     raise FinanceError("owner approval reference already used")
                 return
             totals = self._totals(connection)
+            if totals["legacy_expense_allocation_conflict_count"]:
+                raise FinanceError("historical expense allocation conflict requires reconciliation")
             if totals["unreviewed_overrun_count"]:
                 raise FinanceError("expense overrun requires incident reconciliation; budget remains frozen")
             if monthly_cents > INITIAL_CEILING and (
@@ -252,6 +276,8 @@ class FinanceLedger:
         policy = self._policy(connection)
         totals = self._totals(connection)
         if cents:
+            if totals["legacy_expense_allocation_conflict_count"]:
+                raise FinanceError("historical expense allocation conflict requires reconciliation")
             if policy["frozen"]:
                 raise FinanceError("paid work frozen pending owner approval")
             # Owner authorization is a cumulative gross spending cap, not
@@ -499,7 +525,9 @@ class FinanceLedger:
                 **self._totals(connection),
                 "checked_at": timestamp,
                 "peak_risk_cents": policy["peak_risk_cents"],
-                "paid_work_frozen": bool(policy["frozen"]),
+                "paid_work_frozen": bool(
+                    policy["frozen"] or self._legacy_allocation_conflicts(connection)
+                ),
                 "first_week_exposure_cents": self._week_exposure(connection, self.week_end),
                 "monthly_exposure_cents": self._month_exposure(connection, timestamp[:7]),
                 "limits": {
