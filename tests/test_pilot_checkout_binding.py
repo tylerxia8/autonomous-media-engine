@@ -1,12 +1,14 @@
 """Offline checkout binding regressions. No network, real customer or payment."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import time
 import unittest
 from urllib.parse import urlencode
 
+from aame.finance import FinanceLedger, FinanceError
 from aame.pilot_preflight import _open, _canonical, _digest
 from aame.pilot_checkout_binding import reserve_binding, bind_session
 from aame.pilot_approval_evidence import record_approval
@@ -18,6 +20,7 @@ class PilotCheckoutBindingTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.db = Path(scratch.name) / "private.sqlite"
+        self.ledger = FinanceLedger(self.db, launch_at=datetime(2000, 1, 1, tzinfo=timezone.utc))
         for ref in ("order-a", "order-b", "order-c"):
             plan = {"schema": 1, "order_ref": ref, "currency": "usd",
                     "count": 3, "amount_cents": 7500, "windows": [[0,20000],
@@ -59,7 +62,8 @@ class PilotCheckoutBindingTests(unittest.TestCase):
             "cancel_url": "https://example.invalid/cancel",
         })
         return claim_request(self.db, ref, account_ref=account, live=live,
-                             api_version="2025-02-24.acacia", body=body)
+                             api_version="2025-02-24.acacia", body=body,
+                             ledger=self.ledger, worst_case_cents=0)
 
     def origin(self, ref="order-a", session_id="cs_fixture",
                account="fixture-account", live=False):

@@ -7,10 +7,13 @@ ID from its own creation response. This module cannot attest that response.
 Keep the database and request data private, outside the repository.
 """
 from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import parse_qsl
 import re
 import time
 
+from .finance import FinanceLedger, FinanceError, _cents
 from .pilot_checkout_binding import _open, _descriptor, _read, _read_claim
 from .pilot_preflight import _canonical, _digest, _ref
 from .pilot_approval_evidence import (
@@ -19,17 +22,22 @@ from .pilot_approval_evidence import (
 )
 
 
-def claim_request(database, order_ref, *, account_ref, live, api_version, body):
+def claim_request(database, order_ref, *, account_ref, live, api_version, body,
+                  ledger, worst_case_cents):
     """Persist exact form-encoded POST body before a possible first dispatch.
 
     Only the first successful claimant receives claimed=True. This is a
     local uniqueness result, not authorization. A first claim requires current
     local exact-plan approval in the same write transaction. Existing claims
-    remain reconciliation-only even after a cancellation. STOP, budget, rights,
-    authenticated authority and the external dispatch boundary remain ungated.
+    remain reconciliation-only even after a cancellation. A fresh bounded
+    cost hold shares the same ledger transaction. STOP, rights, authenticated
+    authority and the external dispatch boundary remain ungated.
     No retry is allowed here,
     even within Stripe's retention window; unknown outcomes stay held.
     """
+    if not isinstance(ledger, FinanceLedger) or Path(ledger.path).resolve() != Path(database).resolve():
+        raise FinanceError("checkout requires the same durable finance ledger")
+    _cents(worst_case_cents)
     if not isinstance(api_version, str) or not re.fullmatch(
             r"\d{4}-\d{2}-\d{2}(?:\.[a-z]+)?", api_version):
         raise ValueError("explicit pinned API version required")
@@ -45,8 +53,9 @@ def claim_request(database, order_ref, *, account_ref, live, api_version, body):
     with closing(_approval_open(database)):
         pass
     descriptor = _descriptor(database, order_ref, account_ref, live)
-    with closing(_open(database)) as con, con:
-        con.execute("BEGIN IMMEDIATE")
+    with closing(_open(database)):
+        pass
+    with ledger._write() as con:
         current = _read(con, order_ref, descriptor)
         required = {
             "mode": "payment",
@@ -81,6 +90,14 @@ def claim_request(database, order_ref, *, account_ref, live, api_version, body):
             stored.pop("first_claim_unix")
             # Existing claims are reconciliation-only, including legacy rows.
             stored.pop("approval_sha256", None)
+            prior_cost = stored.pop("worst_case_cents", None)
+            prior_key = stored.pop("reservation_key", None)
+            key = "pilot-checkout:" + current["attempt_ref"]
+            if prior_cost is not None or prior_key is not None:
+                if prior_cost != worst_case_cents or prior_key != key:
+                    raise ValueError("exact checkout cost binding changed")
+            elif worst_case_cents != 0:
+                raise ValueError("legacy claim has no cost binding; hold")
             if stored != stable:
                 raise ValueError("exact checkout request changed")
             return result
@@ -95,8 +112,13 @@ def claim_request(database, order_ref, *, account_ref, live, api_version, body):
             raise ValueError("approval revoked or plan mismatch")
         now = int(time.time())
         _assert_current(con, approval, now)
+        key = "pilot-checkout:" + current["attempt_ref"]
+        if not ledger._reserve_in_transaction(con, key, worst_case_cents,
+                                               now=datetime.fromtimestamp(now, timezone.utc)):
+            raise FinanceError("checkout reservation already exists; hold")
         payload = _canonical(dict(stable, first_claim_unix=now,
-                                  approval_sha256=approval_digest))
+                                  approval_sha256=approval_digest,
+                                  reservation_key=key, worst_case_cents=worst_case_cents))
         con.execute("INSERT INTO pilot_checkout_dispatch VALUES (?,?,?,NULL)",
                     (order_ref, payload, _digest(payload)))
         return dict(_read_claim(con, order_ref, current), claimed=True)

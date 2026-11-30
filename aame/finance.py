@@ -210,39 +210,55 @@ class FinanceLedger:
         _reference(key)
         _cents(cents)
         with self._write() as connection:
-            previous = connection.execute(
-                "SELECT reserved_cents FROM reservations WHERE key = ?", (key,),
-            ).fetchone()
-            if previous is not None:
-                if previous["reserved_cents"] != cents:
-                    raise FinanceError("reservation key already used for a different amount")
-                return
+            self._reserve_in_transaction(connection, key, cents, now=now)
 
-            policy = self._policy(connection)
-            totals = self._totals(connection)
-            if cents:
-                if policy["frozen"]:
-                    raise FinanceError("paid work frozen pending owner approval")
-                # Owner authorization is a cumulative gross spending cap, not
-                # a replenishable net-risk allowance. Receipts never restore it.
-                if policy["monthly_cents"] <= INITIAL_CEILING:
-                    exposure = totals["expenses_cents"] + totals["reserved_cents"]
-                    if exposure + cents > policy["initial_cents"]:
-                        raise FinanceError("initial risk limit exceeded (cumulative spending cap)")
-                elif not totals["verified_cash_break_even"]:
-                    raise FinanceError("expanded spending requires cash break-even")
-                if timestamp < self.week_end:
-                    week = self._week_exposure(connection, self.week_end)
-                    if week + cents > policy["first_week_cents"]:
-                        raise FinanceError("first-week limit exceeded")
-                month = self._month_exposure(connection, timestamp[:7])
-                if month + cents > policy["monthly_cents"]:
-                    raise FinanceError("monthly limit exceeded")
+    def _reserve_in_transaction(self, connection, key, cents, *, now):
+        """Internal shared-write-lock primitive; True only for a fresh hold.
 
-            connection.execute("""
-                INSERT INTO reservations (key, reserved_at, reserved_cents) VALUES (?, ?, ?)
-            """, (key, timestamp, cents))
-            self._update_risk(connection)
+        Caller must use this ledger's connection with BEGIN IMMEDIATE and
+        own the commit/rollback. Never commit or open another writer here.
+        """
+        if not connection.in_transaction:
+            raise FinanceError("reservation requires an active write transaction")
+        timestamp = self._time(now)
+        _reference(key)
+        _cents(cents)
+        if self._policy(connection)["launch"] != self.launch:
+            raise FinanceError("launch date conflicts with the existing ledger")
+        previous = connection.execute(
+            "SELECT reserved_cents FROM reservations WHERE key = ?", (key,),
+        ).fetchone()
+        if previous is not None:
+            if previous["reserved_cents"] != cents:
+                raise FinanceError("reservation key already used for a different amount")
+            return False
+
+        policy = self._policy(connection)
+        totals = self._totals(connection)
+        if cents:
+            if policy["frozen"]:
+                raise FinanceError("paid work frozen pending owner approval")
+            # Owner authorization is a cumulative gross spending cap, not
+            # a replenishable net-risk allowance. Receipts never restore it.
+            if policy["monthly_cents"] <= INITIAL_CEILING:
+                exposure = totals["expenses_cents"] + totals["reserved_cents"]
+                if exposure + cents > policy["initial_cents"]:
+                    raise FinanceError("initial risk limit exceeded (cumulative spending cap)")
+            elif not totals["verified_cash_break_even"]:
+                raise FinanceError("expanded spending requires cash break-even")
+            if timestamp < self.week_end:
+                week = self._week_exposure(connection, self.week_end)
+                if week + cents > policy["first_week_cents"]:
+                    raise FinanceError("first-week limit exceeded")
+            month = self._month_exposure(connection, timestamp[:7])
+            if month + cents > policy["monthly_cents"]:
+                raise FinanceError("monthly limit exceeded")
+
+        connection.execute("""
+            INSERT INTO reservations (key, reserved_at, reserved_cents) VALUES (?, ?, ?)
+        """, (key, timestamp, cents))
+        self._update_risk(connection)
+        return True
 
     def resolve(self, key, *, expense_cents, now, evidence, paid=True):
         """Replace a hold with confirmed expense and release only the unused portion."""
