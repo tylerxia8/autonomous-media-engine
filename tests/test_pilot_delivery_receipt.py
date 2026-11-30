@@ -1,6 +1,7 @@
 """Synthetic completion and acceptance binding; never live cash."""
 from concurrent.futures import ThreadPoolExecutor
 import time
+import sqlite3
 import unittest
 
 import test_pilot_private_delivery as fixture
@@ -95,4 +96,17 @@ class DeliveryReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "irreversible local approval hold"):
             self.accept(receipt)
         self.assertEqual(receipt, self.complete())
+        self.assertFalse(self.pilot.claim()["claimed"])
+
+    def test_operation_index_corruption_blocks_completion_replay_and_acceptance(self):
+        receipt = self.complete()
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE pilot_delivery_receipts SET operation_ref=? WHERE order_ref=?",
+                        ("synthetic_other_operation", "order"))
+        with self.assertRaisesRegex(ValueError, "corrupt delivery evidence"):
+            self.complete()
+        with self.assertRaisesRegex(ValueError, "corrupt delivery evidence"):
+            self.accept(receipt)
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM pilot_delivery_acceptance").fetchone()[0], 0)
         self.assertFalse(self.pilot.claim()["claimed"])
