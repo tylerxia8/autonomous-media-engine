@@ -120,6 +120,8 @@ class FinanceLedgerTest(unittest.TestCase):
         with self.assertRaisesRegex(FinanceError, "cash break-even"):
             self.authorize(monthly=30_000, reference="unlock")
         self.ledger.record_event("cash", "cash", 100, now=LAUNCH, evidence="bank")
+        self.ledger.record_earned_allocation("cash", order_ref="order-1",
+            acceptance_evidence="accept-1", now=LAUNCH)
         with self.assertRaisesRegex(FinanceError, "coverage"):
             self.authorize(monthly=30_000, reference="unlock")
         self.ledger.resolve("work", expense_cents=100, now=LAUNCH, evidence="invoice")
@@ -130,7 +132,9 @@ class FinanceLedgerTest(unittest.TestCase):
         with self.assertRaisesRegex(FinanceError, "exceeds remaining"):
             self.ledger.record_event("extra", "reversal", 1, now=LAUNCH,
                                      evidence="another-reversal", reverses="cash")
-        self.ledger.record_event("recovery", "cash", 100, now=LAUNCH, evidence="new-bank")
+        self.ledger.record_event("recovery", "cash", 101, now=LAUNCH, evidence="new-bank")
+        self.ledger.record_earned_allocation("recovery", order_ref="order-2",
+            acceptance_evidence="accept-2", now=LAUNCH)
         self.authorize(monthly=30_000, reference="unlock")
         with self.assertRaisesRegex(FinanceError, "frozen"):
             self.ledger.reserve("new", 1, now=LAUNCH)
@@ -162,12 +166,70 @@ class FinanceLedgerTest(unittest.TestCase):
         with self.assertRaisesRegex(FinanceError, "cash break-even"):
             self.authorize(monthly=10_000, reference="unlock")
         self.ledger.record_event("more", "cash", 100, now=LAUNCH, evidence="bank-2")
+        self.ledger.record_earned_allocation("receipt", order_ref="order-1",
+            acceptance_evidence="accept-1", now=LAUNCH)
+        self.ledger.record_earned_allocation("more", order_ref="order-2",
+            acceptance_evidence="accept-2", now=LAUNCH)
         self.authorize(monthly=10_000, reference="unlock")
         self.ledger.record_event("refund", "reversal", 100, now=LAUNCH,
                                  evidence="reversal", reverses="receipt")
         self.assertTrue(self.ledger.report(now=LAUNCH)["paid_work_frozen"])
         with self.assertRaisesRegex(FinanceError, "frozen"):
             self.ledger.reserve("blocked", 1, now=LAUNCH)
+
+    def test_prepaid_cash_is_not_earned_and_cannot_unlock_on_restart(self):
+        self.authorize()
+        self.ledger.reserve("work", 2000, now=LAUNCH)
+        self.ledger.record_event("deposit", "cash", 7500, now=LAUNCH, evidence="bank")
+        ledger = FinanceLedger(self.path, launch_at=LAUNCH)
+        report = ledger.report(now=LAUNCH)
+        self.assertEqual(report["received_cash_cents"], 7500)
+        self.assertEqual(report["earned_cleared_cash_cents"], 0)
+        self.assertEqual(report["unclassified_cleared_cash_cents"], 7500)
+        self.assertFalse(report["verified_cash_break_even"])
+        with self.assertRaisesRegex(FinanceError, "cash break-even"):
+            ledger.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                monthly_cents=30000, approval_ref="unlock", now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "cleared receipt"):
+            ledger.record_earned_allocation("unsettled", order_ref="order",
+                acceptance_evidence="accepted", now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "not fulfillment"):
+            ledger.record_earned_allocation("deposit", order_ref="order",
+                acceptance_evidence="bank", now=LAUNCH)
+        ledger.record_earned_allocation("deposit", order_ref="order",
+            acceptance_evidence="accepted", now=LAUNCH)
+        self.assertTrue(ledger.report(now=LAUNCH)["verified_cash_break_even"])
+        self.assertEqual(ledger.report(now=LAUNCH)["limits"]["monthly_cents"], 5000)
+
+    def test_earned_allocation_unique_replay_and_reversal_coverage(self):
+        self.authorize()
+        for key in ("a", "b"):
+            self.ledger.record_event(key, "cash", 100, now=LAUNCH, evidence=f"bank-{key}")
+        def accept(_):
+            self.ledger.record_earned_allocation("a", order_ref="order",
+                acceptance_evidence="accepted", now=LAUNCH)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(accept, range(8)))
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            self.ledger.record_earned_allocation("b", order_ref="order",
+                acceptance_evidence="another", now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            self.ledger.record_earned_allocation("b", order_ref="another",
+                acceptance_evidence="accepted", now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "different evidence"):
+            self.ledger.record_earned_allocation("a", order_ref="changed",
+                acceptance_evidence="changed", now=LAUNCH)
+        self.authorize(monthly=30000, reference="unlock")
+        with self.assertRaisesRegex(FinanceError, "coverage"):
+            self.ledger.reserve("too-much", 101, now=LAUNCH)
+        self.ledger.reserve("covered", 100, now=LAUNCH)
+        self.ledger.record_event("refund", "reversal", 1, now=LAUNCH,
+            evidence="refund-bank", reverses="a")
+        report = self.ledger.report(now=LAUNCH)
+        self.assertEqual(report["earned_cleared_cash_cents"], 99)
+        self.assertEqual(report["unclassified_cleared_cash_cents"], 100)
+        self.assertFalse(report["verified_cash_break_even"])
+        self.assertTrue(report["paid_work_frozen"])
 
     def test_rejects_limit_increases_above_hard_ceilings(self):
         for fields in (
