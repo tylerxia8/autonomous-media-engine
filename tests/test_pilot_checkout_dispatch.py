@@ -235,6 +235,8 @@ class CheckoutDispatchTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         self.ledger.record_event("synthetic_receipt", "cash", 10,
             now=now, evidence="synthetic_bank_credit")
+        self.ledger.record_earned_allocation("synthetic_receipt", order_ref="synthetic_order",
+            acceptance_evidence="synthetic_acceptance", now=now)
         self.ledger.authorize_limits(initial_cents=5000, first_week_cents=3000,
             monthly_cents=30000, approval_ref="synthetic_expansion", now=now)
         self.ledger.record_event("synthetic_reversal", "reversal", 10,
