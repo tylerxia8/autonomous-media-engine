@@ -46,14 +46,16 @@ def _manifest(artifacts, plan):
 
 def _read_delivery(con, order_ref):
     row = con.execute(
-        "SELECT payload,digest FROM pilot_private_delivery WHERE order_ref=?",
+        "SELECT payload,digest,capture_ref,charge_id FROM pilot_private_delivery WHERE order_ref=?",
         (order_ref,)).fetchone()
     if row is None:
         raise ValueError("no private delivery claim")
-    payload, digest = row
+    payload, digest, capture_ref, charge_id = row
     record = json.loads(payload)
     if (_digest(payload) != digest or _canonical(record) != payload
-            or record["order_ref"] != order_ref):
+            or record["order_ref"] != order_ref
+            or record.get("capture_ref") != capture_ref
+            or record.get("charge_id") != charge_id):
         raise ValueError("corrupt private delivery claim")
     return dict(record=record, claim_sha256=digest, claimed=False,
                 live_enabled=False, fulfillment_authorized=False,
