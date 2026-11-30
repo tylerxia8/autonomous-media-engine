@@ -183,5 +183,76 @@ class FinanceLedgerTest(unittest.TestCase):
                     self.ledger.authorize_limits(**limits, approval_ref="owner", now=LAUNCH)
 
 
+
+    def test_expense_overrun_accrues_full_liability_and_freezes(self):
+        self.authorize()
+        self.ledger.reserve("work", 5, now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "exceeds the reservation"):
+            self.ledger.resolve("work", expense_cents=6, now=LAUNCH,
+                                evidence="synthetic-untrusted")
+        self.assertEqual(self.ledger.report(now=LAUNCH)["reserved_cents"], 5)
+        self.ledger.record_expense_overrun("work", actual_cents=6, now=LAUNCH,
+                                           evidence="synthetic-expense-1")
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        reopened.record_expense_overrun("work", actual_cents=6, now=LAUNCH,
+                                        evidence="synthetic-expense-1")
+        report = reopened.report(now=LAUNCH)
+        self.assertEqual(report["expenses_cents"], 6)
+        self.assertEqual(report["unpaid_expense_cents"], 6)
+        self.assertEqual(report["outstanding_cents"], 6)
+        self.assertEqual(report["cash_paid_cents"], 0)
+        self.assertEqual(report["overrun_excess_cents"], 1)
+        self.assertEqual(report["unreviewed_overrun_count"], 1)
+        self.assertEqual(report["first_week_exposure_cents"], 6)
+        self.assertEqual(report["peak_risk_cents"], 6)
+        self.assertTrue(report["paid_work_frozen"])
+        with self.assertRaisesRegex(FinanceError, "frozen"):
+            reopened.reserve("other", 1, now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "incident reconciliation"):
+            reopened.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                                      monthly_cents=5000, approval_ref="new", now=LAUNCH)
+        reopened.record_event("synthetic-receipt", "cash", 10, now=LAUNCH,
+                              evidence="synthetic-bank")
+        self.assertFalse(reopened.report(now=LAUNCH)["verified_cash_break_even"])
+
+    def test_overrun_replay_conflict_and_evidence_reuse(self):
+        self.authorize()
+        for key in ("a", "b"):
+            self.ledger.reserve(key, 5, now=LAUNCH)
+        def observe(_):
+            self.ledger.record_expense_overrun("a", actual_cents=6, now=LAUNCH,
+                                               evidence="synthetic-allocation")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(observe, range(8)))
+        with self.assertRaisesRegex(FinanceError, "different evidence"):
+            self.ledger.record_expense_overrun("a", actual_cents=7, now=LAUNCH,
+                                               evidence="synthetic-allocation")
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            self.ledger.record_expense_overrun("b", actual_cents=6, now=LAUNCH,
+                                               evidence="synthetic-allocation")
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            self.ledger.resolve("b", expense_cents=5, now=LAUNCH,
+                                evidence="synthetic-allocation")
+        with self.assertRaisesRegex(FinanceError, "not cleared payment"):
+            self.ledger.pay_expense("a", now=LAUNCH, evidence="synthetic-allocation")
+        report = self.ledger.report(now=LAUNCH)
+        self.assertEqual(report["unreviewed_overrun_count"], 1)
+        self.assertEqual(report["reserved_cents"], 5)
+        self.assertEqual(report["outstanding_cents"], 11)
+        self.assertEqual(report["cash_paid_cents"], 0)
+
+    def test_overrun_non_overrun_and_missing_reservation_rejected(self):
+        self.authorize()
+        self.ledger.reserve("work", 5, now=LAUNCH)
+        for key, actual in (("work", 5), ("missing", 6)):
+            with self.assertRaises(FinanceError):
+                self.ledger.record_expense_overrun(key, actual_cents=actual, now=LAUNCH,
+                                                   evidence="synthetic-expense")
+        report = self.ledger.report(now=LAUNCH)
+        self.assertEqual(report["reserved_cents"], 5)
+        self.assertFalse(report["paid_work_frozen"])
+        self.assertEqual(report["unreviewed_overrun_count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
