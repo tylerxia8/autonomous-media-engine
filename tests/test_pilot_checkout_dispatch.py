@@ -230,6 +230,30 @@ class CheckoutDispatchTests(unittest.TestCase):
                     self.assertEqual(con.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
                 self.assertEqual(self.ledger.report(now=now)["reserved_cents"], 0)
 
+    def test_reversal_freeze_blocks_fresh_paid_claim_after_restart(self):
+        # Synthetic cleared cash and owner approval only; never use a real ledger.
+        now = datetime.now(timezone.utc)
+        self.ledger.record_event("synthetic_receipt", "cash", 10,
+            now=now, evidence="synthetic_bank_credit")
+        self.ledger.authorize_limits(initial_cents=5000, first_week_cents=3000,
+            monthly_cents=30000, approval_ref="synthetic_expansion", now=now)
+        self.ledger.record_event("synthetic_reversal", "reversal", 10,
+            now=now, evidence="synthetic_bank_reversal", reverses="synthetic_receipt")
+        # Reopen the durable ledger, not just the in-memory test object.
+        self.ledger = FinanceLedger(self.db,
+            launch_at=datetime(2000, 1, 1, tzinfo=timezone.utc))
+        before = self.ledger.report(now=now)
+        self.assertTrue(before["paid_work_frozen"])
+        self.assertFalse(before["verified_cash_break_even"])
+        self.assertEqual(before["received_cash_cents"], 0)
+        with self.assertRaisesRegex(FinanceError, "paid work frozen"):
+            self.claim(worst_case_cents=1)
+        self.assert_no_claim()
+        with closing(_open(self.db)) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
+        after = self.ledger.report(now=now)
+        self.assertEqual(before, after)
+
     def test_timeout_no_replay_or_metadata_recovery(self):
         self.claim()
         self.assertFalse(self.claim()["claimed"])
