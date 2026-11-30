@@ -297,6 +297,7 @@ class FinanceLedger:
                 "SELECT 1 FROM expense_overruns WHERE evidence = ?", (evidence,)
             ).fetchone():
                 raise FinanceError("overrun evidence already allocated")
+            self._check_expense_allocation(connection, key, evidence)
             if expense_cents > previous["reserved_cents"]:
                 raise FinanceError("confirmed expense exceeds the reservation")
             before = self._totals(connection)
@@ -367,11 +368,28 @@ class FinanceLedger:
                 "SELECT 1 FROM expense_overruns WHERE evidence = ?", (evidence,)
             ).fetchone():
                 raise FinanceError("overrun evidence is not cleared payment evidence")
+            if evidence == previous["resolution_evidence"]:
+                raise FinanceError("accrual evidence is not cleared payment evidence")
+            self._check_expense_allocation(connection, key, evidence)
             before = self._totals(connection)
             connection.execute("""
                 UPDATE reservations SET paid_at = ?, payment_evidence = ? WHERE key = ?
             """, (timestamp, evidence, key))
             self._handle_break_even_loss(connection, before)
+
+    @staticmethod
+    def _check_expense_allocation(connection, key, evidence):
+        """Reject reuse across reservations under the existing write lock.
+
+        Trusted callers must supply unique authenticated allocation references,
+        not shared invoice or bank-batch IDs. A directly paid resolution may
+        use one reference for both columns on the same reservation.
+        """
+        if connection.execute("""
+            SELECT 1 FROM reservations WHERE key != ?
+                AND (resolution_evidence = ? OR payment_evidence = ?)
+        """, (key, evidence, evidence)).fetchone():
+            raise FinanceError("expense allocation evidence already allocated")
 
     @staticmethod
     def _reservation(connection, key, timestamp):

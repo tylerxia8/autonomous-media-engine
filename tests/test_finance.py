@@ -254,5 +254,56 @@ class FinanceLedgerTest(unittest.TestCase):
         self.assertEqual(report["unreviewed_overrun_count"], 0)
 
 
+    def test_expense_allocation_reuse_across_reservations(self):
+        self.authorize()
+        for key in ("a", "b"):
+            self.ledger.reserve(key, 100, now=LAUNCH)
+        self.ledger.resolve("a", expense_cents=50, now=LAUNCH,
+                            evidence="allocation-a", paid=False)
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            self.ledger.resolve("b", expense_cents=50, now=LAUNCH,
+                                evidence="allocation-a")
+        with self.assertRaisesRegex(FinanceError, "not cleared payment"):
+            self.ledger.pay_expense("a", now=LAUNCH, evidence="allocation-a")
+        self.ledger.pay_expense("a", now=LAUNCH, evidence="payment-a")
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            self.ledger.resolve("b", expense_cents=50, now=LAUNCH,
+                                evidence="payment-a")
+        self.ledger.resolve("b", expense_cents=50, now=LAUNCH,
+                            evidence="allocation-b", paid=False)
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            reopened.pay_expense("b", now=LAUNCH, evidence="payment-a")
+        with self.assertRaisesRegex(FinanceError, "already allocated"):
+            reopened.pay_expense("b", now=LAUNCH, evidence="allocation-a")
+        report = reopened.report(now=LAUNCH)
+        self.assertEqual(report["cash_paid_cents"], 50)
+        self.assertEqual(report["unpaid_expense_cents"], 50)
+        reopened.pay_expense("b", now=LAUNCH, evidence="payment-b")
+        reopened.pay_expense("b", now=LAUNCH, evidence="payment-b")
+        self.assertEqual(reopened.report(now=LAUNCH)["cash_paid_cents"], 100)
+
+    def test_concurrent_expense_allocation_claims_only_one_reservation(self):
+        self.authorize()
+        for key in ("a", "b"):
+            self.ledger.reserve(key, 100, now=LAUNCH)
+
+        def attempt(key):
+            try:
+                self.ledger.resolve(key, expense_cents=50, now=LAUNCH,
+                                    evidence="one-cleared-allocation")
+            except FinanceError as error:
+                self.assertIn("already allocated", str(error))
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(attempt, ("a", "b"))), 1)
+        report = self.ledger.report(now=LAUNCH)
+        self.assertEqual(report["cash_paid_cents"], 50)
+        self.assertEqual(report["expenses_cents"], 50)
+        self.assertEqual(report["reserved_cents"], 100)
+
+
 if __name__ == "__main__":
     unittest.main()
