@@ -18,14 +18,15 @@ import test_payout_batch_evidence as payout_fixture
 
 
 class PrivateDeliveryClaimTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, count=3):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.db = Path(scratch.name) / "private.sqlite"
         self.ledger = FinanceLedger(self.db, launch_at=datetime(2000, 1, 1, tzinfo=timezone.utc))
-        windows = [[0, 20000], [20000, 40000], [40000, 60000]]
-        plan = dict(schema=1, order_ref="order", currency="usd", amount_cents=7500,
-                    count=3, destination_ref="private_fixture",
+        windows = [[0, 20000], [20000, 40000], [40000, 60000]][:count]
+        amount = count * 2500
+        plan = dict(schema=1, order_ref="order", currency="usd", amount_cents=amount,
+                    count=count, destination_ref="private_fixture",
                     selection_mode="explicit_requested_windows", windows=windows)
         payload = _canonical(plan)
         with closing(_open(self.db)) as con, con:
@@ -44,7 +45,7 @@ class PrivateDeliveryClaimTests(unittest.TestCase):
             "metadata[aame_plan_sha256]": binding["descriptor"]["plan_sha256"],
             "metadata[aame_attempt_ref]": binding["attempt_ref"],
             "line_items[0][price_data][currency]": "usd",
-            "line_items[0][price_data][unit_amount]": "7500",
+            "line_items[0][price_data][unit_amount]": str(amount),
             "line_items[0][quantity]": "1",
             "line_items[0][price_data][product_data][name]": "Synthetic pilot",
             "success_url": "https://example.invalid/success",
@@ -57,14 +58,14 @@ class PrivateDeliveryClaimTests(unittest.TestCase):
             request_sha256=checkout["request_sha256"], session_id="cs_fixture")
         payout = payout_fixture.PayoutBatchTests()
         payout.setUp()
-        session = dict(payout.session, metadata={
+        session = dict(payout.session, amount_total=amount, metadata={
             "aame_plan_sha256": binding["descriptor"]["plan_sha256"],
             "aame_attempt_ref": binding["attempt_ref"]})
         bind_session(self.db, "order", session, retrieved_account_ref="fixture", live=False)
         self.args = dict(account_ref="fixture", live=False,
             destination_ref="private_fixture", capture_ref="synthetic_capture",
-            retrieved_at=int(time.time()), session=session, intent=payout.intent,
-            charge=payout.charge, refunds=payout.refunds, disputes=payout.disputes,
+            retrieved_at=int(time.time()), session=session, intent=dict(payout.intent, amount=amount, amount_received=amount),
+            charge=dict(payout.charge, amount=amount, amount_captured=amount), refunds=payout.refunds, disputes=payout.disputes,
             retrieved_account_ref="fixture", ledger=self.ledger, worst_case_cents=0,
             artifacts=[dict(window=w, sha256=str(i)*64) for i,w in enumerate(windows,1)])
 
