@@ -69,6 +69,12 @@ class FinanceLedger:
                     paid_at TEXT,
                     payment_evidence TEXT
                 );
+                CREATE TABLE IF NOT EXISTS expense_overruns (
+                    reservation_key TEXT PRIMARY KEY NOT NULL REFERENCES reservations(key),
+                    actual_cents INTEGER NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    evidence TEXT UNIQUE NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS financial_events (
                     key TEXT PRIMARY KEY NOT NULL,
                     kind TEXT NOT NULL CHECK (kind IN ('estimate', 'approval', 'cash', 'reversal')),
@@ -125,6 +131,10 @@ class FinanceLedger:
                 COALESCE(SUM(CASE WHEN expense_cents IS NULL THEN reserved_cents END), 0) AS reserved
             FROM reservations
         """).fetchone()
+        overruns = connection.execute("""
+            SELECT COUNT(*) AS incidents, COALESCE(SUM(o.actual_cents - r.reserved_cents), 0) AS excess
+            FROM expense_overruns o JOIN reservations r ON r.key = o.reservation_key
+        """).fetchone()
         cash = events.get("cash", 0) - events.get("reversal", 0)
         paid = costs["paid"]
         unpaid = costs["incurred"] - paid
@@ -142,7 +152,11 @@ class FinanceLedger:
             "outstanding_cents": outstanding,
             "net_cash_cents": cash - paid,
             "capital_at_risk_cents": max(0, paid + outstanding - cash),
-            "verified_cash_break_even": cash > 0 and cash >= costs["incurred"],
+            "unreviewed_overrun_count": overruns["incidents"],
+            "overrun_excess_cents": overruns["excess"],
+            "verified_cash_break_even": (
+                not overruns["incidents"] and cash > 0 and cash >= costs["incurred"]
+            ),
         }
 
     @staticmethod
@@ -191,6 +205,8 @@ class FinanceLedger:
                     raise FinanceError("owner approval reference already used")
                 return
             totals = self._totals(connection)
+            if totals["unreviewed_overrun_count"]:
+                raise FinanceError("expense overrun requires incident reconciliation; budget remains frozen")
             if monthly_cents > INITIAL_CEILING and (
                 not totals["verified_cash_break_even"]
                 or totals["capital_at_risk_cents"] != 0
@@ -277,6 +293,10 @@ class FinanceLedger:
                 ):
                     raise FinanceError("reservation already resolved with different evidence")
                 return
+            if connection.execute(
+                "SELECT 1 FROM expense_overruns WHERE evidence = ?", (evidence,)
+            ).fetchone():
+                raise FinanceError("overrun evidence already allocated")
             if expense_cents > previous["reserved_cents"]:
                 raise FinanceError("confirmed expense exceeds the reservation")
             before = self._totals(connection)
@@ -290,6 +310,47 @@ class FinanceLedger:
             ))
             self._handle_break_even_loss(connection, before)
 
+    def record_expense_overrun(self, key, *, actual_cents, now, evidence):
+        """Journal a confirmed liability above a hold; never authorize an overrun.
+
+        Offline primitive for a trusted reconciliation caller only. Evidence
+        must be an independently authenticated, unique expense allocation,
+        not a raw webhook or a shared invoice ID. The original reserved
+        amount remains immutable; accrued expense replaces its exposure so
+        the liability is counted once, never as a cleared payment. No
+        incident-clearance or live integration is provided.
+        """
+        timestamp = self._time(now)
+        _cents(actual_cents, minimum=1)
+        _reference(evidence)
+        with self._write() as connection:
+            previous = self._reservation(connection, key, timestamp)
+            incident = connection.execute(
+                "SELECT * FROM expense_overruns WHERE reservation_key = ?", (key,)
+            ).fetchone()
+            if incident is not None:
+                if incident["actual_cents"] != actual_cents or incident["evidence"] != evidence:
+                    raise FinanceError("overrun incident already recorded with different evidence")
+                return
+            if previous["expense_cents"] is not None:
+                raise FinanceError("already resolved reservation requires separate incident review")
+            if actual_cents <= previous["reserved_cents"]:
+                raise FinanceError("expense does not exceed the reservation")
+            if connection.execute(
+                "SELECT 1 FROM reservations WHERE resolution_evidence = ? OR payment_evidence = ?",
+                (evidence, evidence),
+            ).fetchone():
+                raise FinanceError("overrun evidence already allocated")
+            connection.execute("""
+                INSERT INTO expense_overruns VALUES (?, ?, ?, ?)
+            """, (key, actual_cents, timestamp, evidence))
+            connection.execute("""
+                UPDATE reservations SET expense_cents = ?, resolved_at = ?,
+                    resolution_evidence = ?, resolved_as_paid = 0 WHERE key = ?
+            """, (actual_cents, timestamp, evidence, key))
+            connection.execute("UPDATE budget SET frozen = 1 WHERE singleton = 1")
+            self._update_risk(connection)
+
     def pay_expense(self, key, *, now, evidence):
         """Match previously accrued expense against cleared cash payment evidence."""
         timestamp = self._time(now)
@@ -302,6 +363,10 @@ class FinanceLedger:
                 if previous["payment_evidence"] != evidence:
                     raise FinanceError("expense is already paid with different evidence")
                 return
+            if connection.execute(
+                "SELECT 1 FROM expense_overruns WHERE evidence = ?", (evidence,)
+            ).fetchone():
+                raise FinanceError("overrun evidence is not cleared payment evidence")
             before = self._totals(connection)
             connection.execute("""
                 UPDATE reservations SET paid_at = ?, payment_evidence = ? WHERE key = ?
