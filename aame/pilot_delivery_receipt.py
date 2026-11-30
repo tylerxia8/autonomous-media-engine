@@ -36,15 +36,21 @@ def _journal(database):
 
 def _read(con, table, order_ref):
     # The table name is selected only by these internal call sites.
+    columns = "evidence_ref,payload,digest"
+    if table == "pilot_delivery_receipts":
+        columns += ",operation_ref"
+    elif table != "pilot_delivery_acceptance":
+        raise ValueError("unknown delivery evidence journal")
     row = con.execute(
-        f"SELECT evidence_ref,payload,digest FROM {table} WHERE order_ref=?",
+        f"SELECT {columns} FROM {table} WHERE order_ref=?",
         (order_ref,)).fetchone()
     if row is None:
         return None
-    evidence, payload, digest = row
+    evidence, payload, digest = row[:3]
     record = json.loads(payload)
     if (_digest(payload) != digest or _canonical(record) != payload
-            or record["order_ref"] != order_ref or record["evidence_ref"] != evidence):
+            or record["order_ref"] != order_ref or record["evidence_ref"] != evidence
+            or (table == "pilot_delivery_receipts" and record.get("operation_ref") != row[3])):
         raise ValueError("corrupt delivery evidence")
     return record, digest
 
