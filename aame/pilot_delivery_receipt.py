@@ -11,7 +11,9 @@ from contextlib import closing
 import json
 import time
 
-from .pilot_approval_evidence import _opaque, _assert_not_held, _open as _approval_open
+from .pilot_approval_evidence import (
+    _opaque, _assert_not_held, _read as _read_approval, _open as _approval_open,
+)
 from .pilot_preflight import _canonical, _digest
 from .pilot_checkout_binding import _open
 from .pilot_private_delivery import _read_delivery, _manifest
@@ -148,6 +150,14 @@ def record_acceptance(database, order_ref, *, completion_sha256, claim_sha256,
                 raise ValueError("acceptance evidence changed; hold for reconciliation")
             return _result(*prior)
         _assert_not_held(con, order_ref)
+        # Explicit revocation is stored separately from the cancellation/expiry
+        # hold table. Do not treat a historical delivery as a new acceptance.
+        approval, approval_digest, revoked = _read_approval(con, order_ref)
+        if revoked is not None:
+            raise ValueError("approval revoked; new acceptance held")
+        if (approval_digest != claim["record"]["approval_sha256"]
+                or approval["plan_sha256"] != delivery["plan_sha256"]):
+            raise ValueError("acceptance approval does not match delivery claim")
         if con.execute("SELECT 1 FROM pilot_delivery_acceptance WHERE evidence_ref=?",
                        (evidence_ref,)).fetchone():
             raise ValueError("acceptance evidence already allocated")
