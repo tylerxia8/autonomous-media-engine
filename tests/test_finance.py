@@ -434,5 +434,71 @@ class FinanceLedgerTest(unittest.TestCase):
         self.assertFalse(reversed_week["authorizes_budget_expansion"])
 
 
+
+    def test_late_expense_after_paid_original_and_exhausted_cap(self):
+        self.authorize()
+        self.ledger.reserve("original", 100, now=LAUNCH)
+        self.ledger.resolve("original", expense_cents=100, now=LAUNCH,
+                            evidence="original-paid")
+        self.ledger.reserve("other", 2900, now=LAUNCH)
+        later = LAUNCH + timedelta(days=1)
+        def observe(_):
+            self.ledger.record_late_expense("original", "late", incremental_cents=1500,
+                                            now=later, evidence="late-accrual")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(observe, range(8)))
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        reopened.record_late_expense("original", "late", incremental_cents=1500,
+                                     now=later, evidence="late-accrual")
+        report = reopened.report(now=later)
+        self.assertEqual(report["expenses_cents"], 1600)
+        self.assertEqual(report["cash_paid_cents"], 100)
+        self.assertEqual(report["unpaid_expense_cents"], 1500)
+        self.assertEqual(report["first_week_exposure_cents"], 4500)
+        self.assertEqual(report["unreviewed_overrun_count"], 1)
+        self.assertTrue(report["paid_work_frozen"])
+        with reopened._write() as connection:
+            original = connection.execute(
+                "SELECT expense_cents, payment_evidence FROM reservations WHERE key = 'original'"
+            ).fetchone()
+            self.assertEqual(tuple(original), (100, "original-paid"))
+        with self.assertRaisesRegex(FinanceError, "frozen"):
+            reopened.reserve("blocked", 1, now=later)
+        with self.assertRaisesRegex(FinanceError, "not cleared payment"):
+            reopened.pay_expense("late", now=later, evidence="late-accrual")
+        reopened.pay_expense("late", now=later, evidence="late-paid")
+        reopened.pay_expense("late", now=later, evidence="late-paid")
+        report = reopened.report(now=later)
+        self.assertEqual(report["cash_paid_cents"], 1600)
+        self.assertEqual(report["unpaid_expense_cents"], 0)
+        self.assertTrue(report["paid_work_frozen"])
+        self.assertFalse(report["verified_cash_break_even"])
+
+    def test_late_expense_rejects_aliases_conflicts_and_unresolved_original(self):
+        self.authorize()
+        for key in ("a", "b", "open"):
+            self.ledger.reserve(key, 100, now=LAUNCH)
+        for key in ("a", "b"):
+            self.ledger.resolve(key, expense_cents=100, now=LAUNCH,
+                                evidence="paid-" + key)
+        self.ledger.record_late_expense("a", "late", incremental_cents=1500,
+                                         now=LAUNCH, evidence="late-accrual")
+        for parent, key, cents, evidence in (
+            ("b", "late", 1500, "late-accrual"),
+            ("a", "late", 1501, "late-accrual"),
+            ("a", "alias", 1500, "late-accrual"),
+            ("a", "b", 1500, "new"),
+            ("a", "new", 1500, "paid-b"),
+            ("open", "new", 1500, "new"),
+            ("late", "new", 1500, "new"),
+            ("missing", "new", 1500, "new"),
+        ):
+            with self.subTest(parent=parent, key=key, evidence=evidence):
+                with self.assertRaises(FinanceError):
+                    self.ledger.record_late_expense(parent, key, incremental_cents=cents,
+                                                     now=LAUNCH, evidence=evidence)
+        self.assertEqual(self.ledger.report(now=LAUNCH)["expenses_cents"], 1700)
+        self.assertEqual(self.ledger.report(now=LAUNCH)["unreviewed_overrun_count"], 1)
+
 if __name__ == "__main__":
     unittest.main()
