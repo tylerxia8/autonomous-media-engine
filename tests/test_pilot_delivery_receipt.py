@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 
 import test_pilot_private_delivery as fixture
-from aame.pilot_approval_evidence import hold_order
+from aame.pilot_approval_evidence import hold_order, revoke_approval
 from aame.pilot_delivery_receipt import record_completion, record_acceptance
 
 
@@ -143,4 +143,28 @@ class DeliveryReceiptTests(unittest.TestCase):
                     con.execute(f"UPDATE pilot_private_delivery SET {column}=? WHERE order_ref=?",
                                 (self.claim["record"][column], "order"))
         self.assertEqual(receipt, self.complete())
+        self.assertFalse(self.pilot.claim()["claimed"])
+
+    def test_revoked_approval_blocks_first_acceptance_but_preserves_completion(self):
+        receipt = self.complete()
+        revoke_approval(self.db, "order",
+                        evidence_sha256=self.claim["record"]["approval_sha256"])
+        with self.assertRaisesRegex(ValueError, "approval revoked"):
+            self.accept(receipt)
+        self.assertEqual(receipt, self.complete())
+        self.assertFalse(self.pilot.claim()["claimed"])
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute(
+                "SELECT count(*) FROM pilot_delivery_acceptance").fetchone()[0], 0)
+
+    def test_existing_acceptance_replay_after_revocation_is_historical_only(self):
+        receipt = self.complete()
+        accepted = self.accept(receipt)
+        revoke_approval(self.db, "order",
+                        evidence_sha256=self.claim["record"]["approval_sha256"])
+        replay = self.accept(receipt, accepted_at=accepted["record"]["accepted_at"])
+        self.assertEqual(accepted, replay)
+        self.assertFalse(replay["earned_revenue"])
+        self.assertFalse(replay["cash_verified"])
+        self.assertFalse(replay["fulfillment_authorized"])
         self.assertFalse(self.pilot.claim()["claimed"])
