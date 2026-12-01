@@ -142,6 +142,17 @@ class FinanceLedger:
         """).fetchone()[0]
 
     @staticmethod
+    def _pilot_ledger(connection):
+        # Until authenticated, exact-order bank allocation exists, the pilot
+        # journal must live in a dedicated ledger. Block generic allocation
+        # for the entire database, not just known order IDs (aliases bypass
+        # an order-only check). Even an empty initialized journal is a hold.
+        return connection.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'pilot_preflight'
+        """).fetchone() is not None
+
+    @staticmethod
     def _totals(connection):
         events = {
             row["kind"]: row["amount"]
@@ -172,6 +183,11 @@ class FinanceLedger:
             FROM earned_allocations a JOIN financial_events f ON f.key = a.receipt_key
             WHERE f.kind = 'cash'
         """).fetchone()[0]
+        pilot_hold = FinanceLedger._pilot_ledger(connection)
+        if pilot_hold:
+            # Keep historical raw cash and allocation rows for reconciliation,
+            # but do not rely on unbound classifications for budget expansion.
+            earned = 0
         paid = costs["paid"]
         unpaid = costs["incurred"] - paid
         outstanding = costs["reserved"] + unpaid
@@ -180,6 +196,7 @@ class FinanceLedger:
             "approved_cents": events.get("approval", 0),
             "received_cash_cents": cash,
             "earned_cleared_cash_cents": earned,
+            "pilot_earned_allocation_held": pilot_hold,
             "unclassified_cleared_cash_cents": cash - earned,
             "gross_received_cash_cents": events.get("cash", 0),
             "reversed_cash_cents": events.get("reversal", 0),
@@ -489,6 +506,8 @@ class FinanceLedger:
         acceptance, net bank allocation, and absence of outstanding refund
         liability first. No shared receipt, partial allocation, or aggregation
         is supported. This journal does not authenticate any evidence itself.
+        A dedicated pilot database is excluded until the exact-order settlement
+        gate exists. Do not mix generic campaign allocations with pilot orders.
         """
         timestamp = self._time(now)
         for ref in (receipt_key, order_ref, acceptance_evidence):
@@ -502,6 +521,8 @@ class FinanceLedger:
                 if tuple(previous) != (order_ref, acceptance_evidence):
                     raise FinanceError("earned receipt already allocated with different evidence")
                 return
+            if self._pilot_ledger(connection):
+                raise FinanceError("pilot earned allocation requires authenticated exact-order settlement")
             receipt = connection.execute("""
                 SELECT recorded_at, evidence FROM financial_events
                 WHERE key = ? AND kind = 'cash'
