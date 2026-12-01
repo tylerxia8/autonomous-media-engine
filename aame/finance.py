@@ -75,6 +75,11 @@ class FinanceLedger:
                     observed_at TEXT NOT NULL,
                     evidence TEXT UNIQUE NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS late_expense_links (
+                    reservation_key TEXT PRIMARY KEY NOT NULL REFERENCES expense_overruns(reservation_key),
+                    original_key TEXT NOT NULL REFERENCES reservations(key),
+                    CHECK (reservation_key != original_key)
+                );
                 CREATE TABLE IF NOT EXISTS financial_events (
                     key TEXT PRIMARY KEY NOT NULL,
                     kind TEXT NOT NULL CHECK (kind IN ('estimate', 'approval', 'cash', 'reversal')),
@@ -414,6 +419,62 @@ class FinanceLedger:
                 UPDATE reservations SET expense_cents = ?, resolved_at = ?,
                     resolution_evidence = ?, resolved_as_paid = 0 WHERE key = ?
             """, (actual_cents, timestamp, evidence, key))
+            connection.execute("UPDATE budget SET frozen = 1 WHERE singleton = 1")
+            self._update_risk(connection)
+
+    def record_late_expense(self, original_key, key, *, incremental_cents, now, evidence):
+        """Record a confirmed incremental liability after an original hold resolved.
+
+        Reconciliation only, never a dispatch or cost authorization. A trusted
+        caller authenticates the incremental expense, its original commitment,
+        and unique allocation reference independently. The zero-hold child is
+        created already accrued and frozen in one transaction, even above cap.
+        Its original paid/accrued row remains immutable. No automatic clearance.
+        """
+        timestamp = self._time(now)
+        for ref in (original_key, key, evidence):
+            _reference(ref)
+        _cents(incremental_cents, minimum=1)
+        if original_key == key:
+            raise FinanceError("late expense requires a distinct child key")
+        with self._write() as connection:
+            original = self._reservation(connection, original_key, timestamp)
+            if original["resolved_at"] is None or timestamp < original["resolved_at"]:
+                raise FinanceError("late expense requires a resolved original")
+            if connection.execute(
+                "SELECT 1 FROM late_expense_links WHERE reservation_key = ?",
+                (original_key,),
+            ).fetchone():
+                raise FinanceError("late expense must reference the original commitment")
+            previous = connection.execute("""
+                SELECT l.original_key, o.actual_cents, o.evidence
+                FROM late_expense_links l JOIN expense_overruns o
+                    ON o.reservation_key = l.reservation_key
+                WHERE l.reservation_key = ?
+            """, (key,)).fetchone()
+            if previous is not None:
+                if tuple(previous) != (original_key, incremental_cents, evidence):
+                    raise FinanceError("late expense already recorded with different evidence")
+                return
+            if connection.execute("SELECT 1 FROM reservations WHERE key = ?", (key,)).fetchone():
+                raise FinanceError("late expense child key already allocated")
+            if connection.execute(
+                "SELECT 1 FROM expense_overruns WHERE evidence = ?", (evidence,)
+            ).fetchone():
+                raise FinanceError("overrun evidence already allocated")
+            self._check_expense_allocation(connection, key, evidence)
+            connection.execute("""
+                INSERT INTO reservations
+                    (key, reserved_at, reserved_cents, expense_cents, resolved_at,
+                     resolution_evidence, resolved_as_paid)
+                VALUES (?, ?, 0, ?, ?, ?, 0)
+            """, (key, timestamp, incremental_cents, timestamp, evidence))
+            connection.execute("""
+                INSERT INTO expense_overruns VALUES (?, ?, ?, ?)
+            """, (key, incremental_cents, timestamp, evidence))
+            connection.execute("""
+                INSERT INTO late_expense_links VALUES (?, ?)
+            """, (key, original_key))
             connection.execute("UPDATE budget SET frozen = 1 WHERE singleton = 1")
             self._update_risk(connection)
 
