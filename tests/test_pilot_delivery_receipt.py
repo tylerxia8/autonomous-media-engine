@@ -168,3 +168,41 @@ class DeliveryReceiptTests(unittest.TestCase):
         self.assertFalse(replay["cash_verified"])
         self.assertFalse(replay["fulfillment_authorized"])
         self.assertFalse(self.pilot.claim()["claimed"])
+
+
+    def test_pilot_generic_earned_allocation_held_even_for_alias(self):
+        from datetime import datetime, timezone
+        from aame.finance import FinanceError, FinanceLedger
+        accepted = self.accept(self.complete())
+        now = datetime.now(timezone.utc)
+        ledger = self.pilot.ledger
+        ledger.record_event("synthetic-bank", "cash", 7500, now=now,
+                            evidence="synthetic_bank_statement")
+        for order_ref, evidence in (
+            ("order", accepted["evidence_sha256"]),
+            ("alias", "arbitrary_acceptance"),
+        ):
+            with self.subTest(order_ref=order_ref), self.assertRaisesRegex(
+                    FinanceError, "authenticated exact-order settlement"):
+                ledger.record_earned_allocation("synthetic-bank", order_ref=order_ref,
+                    acceptance_evidence=evidence, now=now)
+        report = ledger.report(now=now)
+        self.assertTrue(report["pilot_earned_allocation_held"])
+        self.assertEqual(report["received_cash_cents"], 7500)
+        self.assertEqual(report["earned_cleared_cash_cents"], 0)
+        self.assertFalse(report["verified_cash_break_even"])
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM earned_allocations").fetchone()[0], 0)
+            # Simulate a historical classification from before containment.
+            con.execute("INSERT INTO earned_allocations VALUES (?,?,?,?)",
+                ("synthetic-bank", "historical-alias", "historical-evidence", now.isoformat()))
+        ledger.record_earned_allocation("synthetic-bank", order_ref="historical-alias",
+            acceptance_evidence="historical-evidence", now=now)
+        report = ledger.report(now=now)
+        self.assertEqual(report["received_cash_cents"], 7500)
+        self.assertEqual(report["unclassified_cleared_cash_cents"], 7500)
+        self.assertEqual(report["earned_cleared_cash_cents"], 0)
+        self.assertFalse(report["verified_cash_break_even"])
+        with self.assertRaisesRegex(FinanceError, "cash break-even"):
+            ledger.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                monthly_cents=30000, approval_ref="synthetic-expanded", now=now)
