@@ -561,7 +561,12 @@ class FinanceLedger:
                 connection.execute("UPDATE budget SET frozen = 1 WHERE singleton = 1")
 
     def trailing_week(self, *, now):
-        """Return the seven-day window of incurred and cleared activity."""
+        """Return recorded seven-day cash flow, not earned revenue or authority.
+
+        Includes unclassified prepayments and cash reversals in this window.
+        The historical target flag is retained only as a cash-flow alias.
+        Use the separate lifetime earned-allocation and risk gate for budgets.
+        """
         end = self._time(now)
         start = _utc(now - timedelta(days=7))
         with closing(self._connect()) as connection, connection:
@@ -593,7 +598,10 @@ class FinanceLedger:
             "net_cash_cents": net,
             "net_cash_per_day_cents_floor": net // 7,
             "daily_target_cents": 1_000,
-            "meets_daily_cash_target": net >= 7_000,
+            "metric_basis": "recorded_cash_flow_only",
+            "authorizes_budget_expansion": False,
+            "meets_daily_cash_flow_target": net >= 7_000,
+            "meets_daily_cash_target": net >= 7_000,  # legacy cash-flow alias
         }
 
     def report(self, *, now):

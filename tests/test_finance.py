@@ -412,5 +412,27 @@ class FinanceLedgerTest(unittest.TestCase):
 
 
 
+    def test_trailing_week_prepayment_target_is_not_earned_or_budget_authority(self):
+        self.authorize()
+        self.ledger.record_event("synthetic-prepayment", "cash", 7500,
+                                 now=LAUNCH, evidence="synthetic-bank-credit")
+        weekly = self.ledger.trailing_week(now=LAUNCH)
+        self.assertEqual(weekly["metric_basis"], "recorded_cash_flow_only")
+        self.assertTrue(weekly["meets_daily_cash_flow_target"])
+        self.assertTrue(weekly["meets_daily_cash_target"])
+        self.assertFalse(weekly["authorizes_budget_expansion"])
+        self.assertFalse(self.ledger.report(now=LAUNCH)["verified_cash_break_even"])
+        with self.assertRaisesRegex(FinanceError, "cash break-even"):
+            self.authorize(monthly=30000, reference="synthetic-expansion")
+        later = LAUNCH + timedelta(days=1)
+        self.ledger.record_event("synthetic-refund", "reversal", 1000,
+                                 now=later, evidence="synthetic-bank-debit",
+                                 reverses="synthetic-prepayment")
+        reversed_week = self.ledger.trailing_week(now=later)
+        self.assertEqual(reversed_week["net_cash_cents"], 6500)
+        self.assertFalse(reversed_week["meets_daily_cash_flow_target"])
+        self.assertFalse(reversed_week["authorizes_budget_expansion"])
+
+
 if __name__ == "__main__":
     unittest.main()
