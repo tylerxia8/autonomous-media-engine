@@ -17,11 +17,23 @@ from aame.pilot_checkout_dispatch import claim_request, record_origin, require_o
 
 
 class CheckoutDispatchTests(unittest.TestCase):
-    def setUp(self, approved=True):
+    def setUp(self, approved=True, legacy_expanded=False):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.db = Path(scratch.name) / "private.sqlite"
         self.ledger = FinanceLedger(self.db, launch_at=datetime(2000, 1, 1, tzinfo=timezone.utc))
+        if legacy_expanded:
+            # Simulate an expanded generic ledger before the pilot journal
+            # existed; never bypass containment to seed a new pilot allocation.
+            now = datetime.now(timezone.utc)
+            self.ledger.record_event("synthetic_receipt", "cash", 10,
+                now=now, evidence="synthetic_bank_credit")
+            self.ledger.record_earned_allocation("synthetic_receipt",
+                order_ref="synthetic_order",
+                acceptance_evidence="synthetic_acceptance", now=now)
+            self.ledger.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                monthly_cents=30000, approval_ref="synthetic_expansion", now=now)
+            self.assertTrue(self.ledger.report(now=now)["verified_cash_break_even"])
         plan = {"schema": 1, "order_ref": "order", "currency": "usd",
                 "amount_cents": 7500, "count": 3,
                 "windows": [[0, 20000], [20000, 40000], [40000, 60000]]}
@@ -230,15 +242,18 @@ class CheckoutDispatchTests(unittest.TestCase):
                     self.assertEqual(con.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
                 self.assertEqual(self.ledger.report(now=now)["reserved_cents"], 0)
 
-    def test_reversal_freeze_blocks_fresh_paid_claim_after_restart(self):
-        # Synthetic cleared cash and owner approval only; never use a real ledger.
+    def test_legacy_expansion_held_before_and_after_reversal_and_restart(self):
+        self.setUp(legacy_expanded=True)
         now = datetime.now(timezone.utc)
-        self.ledger.record_event("synthetic_receipt", "cash", 10,
-            now=now, evidence="synthetic_bank_credit")
-        self.ledger.record_earned_allocation("synthetic_receipt", order_ref="synthetic_order",
-            acceptance_evidence="synthetic_acceptance", now=now)
-        self.ledger.authorize_limits(initial_cents=5000, first_week_cents=3000,
-            monthly_cents=30000, approval_ref="synthetic_expansion", now=now)
+        held = self.ledger.report(now=now)
+        self.assertTrue(held["pilot_earned_allocation_held"])
+        self.assertTrue(held["paid_work_frozen"])
+        self.assertFalse(held["verified_cash_break_even"])
+        self.assertEqual(held["received_cash_cents"], 10)
+        self.assertEqual(held["earned_cleared_cash_cents"], 0)
+        with self.assertRaisesRegex(FinanceError, "expanded spending requires earned cash"):
+            self.claim(worst_case_cents=1)
+        self.assert_no_claim()
         self.ledger.record_event("synthetic_reversal", "reversal", 10,
             now=now, evidence="synthetic_bank_reversal", reverses="synthetic_receipt")
         # Reopen the durable ledger, not just the in-memory test object.
@@ -248,7 +263,7 @@ class CheckoutDispatchTests(unittest.TestCase):
         self.assertTrue(before["paid_work_frozen"])
         self.assertFalse(before["verified_cash_break_even"])
         self.assertEqual(before["received_cash_cents"], 0)
-        with self.assertRaisesRegex(FinanceError, "paid work frozen"):
+        with self.assertRaisesRegex(FinanceError, "expanded spending requires earned cash"):
             self.claim(worst_case_cents=1)
         self.assert_no_claim()
         with closing(_open(self.db)) as con:
