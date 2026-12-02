@@ -305,12 +305,19 @@ class FinanceLedger:
         """
         timestamp = self._time(now)
         _reference(approval_ref)
-        _cents(initial_cents, maximum=INITIAL_CEILING)
-        _cents(first_week_cents, maximum=FIRST_WEEK_CEILING)
-        _cents(monthly_cents, maximum=MONTHLY_CEILING)
+        amounts = (initial_cents, first_week_cents, monthly_cents)
+        # Reject malformed amounts before touching authority. A well-formed
+        # authenticated revision outside the policy is different: observe it
+        # durably without applying any of its requested caps.
+        for amount in amounts:
+            _cents(amount)
         if decision_revision is not None:
             _cents(decision_revision, minimum=1)
-        amounts = (initial_cents, first_week_cents, monthly_cents)
+        outside_policy = any(amount > ceiling for amount, ceiling in zip(
+            amounts, (INITIAL_CEILING, FIRST_WEEK_CEILING, MONTHLY_CEILING),
+        ))
+        if outside_policy and decision_revision is None:
+            raise FinanceError("invalid USD cent amount")
         rejection = None
         with self._write() as connection:
             latest = connection.execute("""
@@ -351,6 +358,8 @@ class FinanceLedger:
             """, (approval_ref, approval_ref)).fetchone()
             if rejection is None and (previous is not None or rejected_reference is not None):
                 rejection = "owner approval reference already used"
+            if rejection is None and outside_policy:
+                rejection = "authenticated owner decision exceeds hard ceiling; paid work frozen"
             if rejection is None:
                 totals = self._totals(connection)
                 if totals["legacy_expense_allocation_conflict_count"]:
