@@ -71,6 +71,10 @@ class FinanceLedger:
                     monthly_cents INTEGER NOT NULL,
                     reason TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS rejected_budget_references (
+                    approval_ref TEXT PRIMARY KEY NOT NULL,
+                    first_observed_revision INTEGER NOT NULL CHECK (first_observed_revision > 0)
+                );
                 CREATE TABLE IF NOT EXISTS reservations (
                     key TEXT PRIMARY KEY NOT NULL,
                     reserved_at TEXT NOT NULL,
@@ -294,7 +298,9 @@ class FinanceLedger:
         A live intake must authenticate the current owner decision and its
         monotonic revision independently of the observation timestamp. On
         migration, the first revision must be the verified current decision,
-        not a historical replay. Unversioned callers are legacy offline only;
+        not a historical replay. Each approval_ref identifies one immutable
+        authenticated decision; recovery from a rejected current or newer
+        revision requires a fresh reference. Unversioned callers are legacy offline only;
         once a revision is recorded no new unversioned decision is accepted.
         """
         timestamp = self._time(now)
@@ -337,7 +343,13 @@ class FinanceLedger:
                     raise FinanceError("owner approval reference already used")
                 if last_observed is not None and timestamp < last_observed:
                     raise FinanceError("backdated legacy owner approval")
-            if rejection is None and previous is not None:
+            rejected_reference = connection.execute("""
+                SELECT 1 FROM rejected_budget_revisions WHERE approval_ref = ?
+                UNION ALL
+                SELECT 1 FROM rejected_budget_references WHERE approval_ref = ?
+                LIMIT 1
+            """, (approval_ref, approval_ref)).fetchone()
+            if rejection is None and (previous is not None or rejected_reference is not None):
                 rejection = "owner approval reference already used"
             if rejection is None:
                 totals = self._totals(connection)
@@ -357,6 +369,11 @@ class FinanceLedger:
                 # Preserve the highest observed revision even when its caps
                 # cannot be enacted. Neither a same-revision retry nor an
                 # older accepted replay can clear this hold.
+                # Keep references of same-revision conflicts too; the
+                # high-water journal has only one row per revision.
+                connection.execute("""
+                    INSERT OR IGNORE INTO rejected_budget_references VALUES (?, ?)
+                """, (approval_ref, decision_revision))
                 if latest is None or decision_revision > latest:
                     connection.execute("""
                         INSERT INTO rejected_budget_revisions VALUES (?, ?, ?, ?, ?, ?, ?)

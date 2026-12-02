@@ -48,6 +48,50 @@ class FinanceLedgerTest(unittest.TestCase):
         reopened.authorize_limits(**dict(first, approval_ref="new", decision_revision=4))
         reopened.reserve("allowed", 1, now=LAUNCH)
 
+    def test_rejected_reference_cannot_authorize_a_newer_revision(self):
+        import sqlite3
+        first = dict(initial_cents=5000, first_week_cents=3000,
+                     monthly_cents=5000, approval_ref="allow",
+                     decision_revision=1, now=LAUNCH)
+        self.ledger.authorize_limits(**first)
+        denied = dict(first, monthly_cents=30000, approval_ref="denied",
+                      decision_revision=3)
+        with self.assertRaisesRegex(FinanceError, "cleared cash break-even"):
+            self.ledger.authorize_limits(**denied)
+        # Simulate an older journal where only the revision row exists.
+        with sqlite3.connect(self.path) as connection:
+            connection.execute("DELETE FROM rejected_budget_references")
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "reference already used"):
+            reopened.authorize_limits(**dict(first, approval_ref="denied",
+                                             decision_revision=5))
+        with self.assertRaisesRegex(FinanceError, "stale"):
+            reopened.authorize_limits(**dict(first, approval_ref="intermediate",
+                                             decision_revision=4))
+        reopened.authorize_limits(**first)
+        self.assertTrue(reopened.report(now=LAUNCH)["paid_work_frozen"])
+        with self.assertRaisesRegex(FinanceError, "frozen"):
+            reopened.reserve("blocked", 1, now=LAUNCH)
+        reopened.authorize_limits(**dict(first, approval_ref="fresh",
+                                         decision_revision=6))
+        reopened.reserve("allowed", 1, now=LAUNCH)
+
+    def test_same_revision_conflict_reference_is_not_reusable(self):
+        first = dict(initial_cents=5000, first_week_cents=3000,
+                     monthly_cents=5000, approval_ref="allow",
+                     decision_revision=1, now=LAUNCH)
+        self.ledger.authorize_limits(**first)
+        with self.assertRaisesRegex(FinanceError, "conflicting current"):
+            self.ledger.authorize_limits(**dict(first, approval_ref="conflict"))
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "reference already used"):
+            reopened.authorize_limits(**dict(first, approval_ref="conflict",
+                                             decision_revision=2))
+        self.assertTrue(reopened.report(now=LAUNCH)["paid_work_frozen"])
+        reopened.authorize_limits(**dict(first, approval_ref="fresh",
+                                         decision_revision=3))
+        reopened.reserve("allowed", 1, now=LAUNCH)
+
     def test_rejected_first_versioned_decision_blocks_legacy_authority(self):
         self.authorize()
         with self.assertRaisesRegex(FinanceError, "cleared cash break-even"):
