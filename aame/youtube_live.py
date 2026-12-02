@@ -96,8 +96,8 @@ def authorize(client_file, output):
     return {"state": "credentials_saved"}
 
 
-def advance(args, *, clock=None, token_factory=refresh_access_token,
-            transport_factory=YouTubeTransport, dispatcher_factory=UploadDispatcher):
+def advance(args, *, clock=None, token_factory=None,
+            transport_factory=None, dispatcher_factory=None):
     """Public entry point: validate locally; no live dispatch until integration."""
     if args.execute:
         raise ValueError("live publication disabled: durable authorization integration required")
@@ -107,13 +107,22 @@ def advance(args, *, clock=None, token_factory=refresh_access_token,
     )
 
 
-def _advance_candidate(args, *, clock=None, token_factory=refresh_access_token,
-                       transport_factory=YouTubeTransport, dispatcher_factory=UploadDispatcher):
+def _advance_candidate(args, *, clock=None, token_factory=None,
+                       transport_factory=None, dispatcher_factory=None):
     """Unreleased transport candidate retained for offline contract testing.
 
-    Not a production entry point. Requires a trusted durable job resolver,
-    independent QA, rights, quota, budget and global stop checks before release.
+    Not a production entry point. Execute requires explicit fixture factories;
+    dependency injection is not a sandbox or a production authorization gate.
+    A future live path requires a trusted durable job resolver, independent QA,
+    rights, quota, budget and global stop checks.
     """
+    if args.execute:
+        factories = (token_factory, transport_factory, dispatcher_factory)
+        live_factories = (refresh_access_token, YouTubeTransport, UploadDispatcher)
+        if any(not callable(factory) for factory in factories) or any(
+            factory is live for factory in factories for live in live_factories
+        ):
+            raise ValueError("offline execution requires explicit fixture factories")
     clock = clock or (lambda: datetime.now(timezone.utc))
     approval_bytes = read_file(args.approval, limit=65536, private=True)
     approval = json.loads(approval_bytes)
