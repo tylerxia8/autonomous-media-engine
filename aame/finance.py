@@ -58,6 +58,10 @@ class FinanceLedger:
                     first_week_cents INTEGER NOT NULL,
                     monthly_cents INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS budget_decision_revisions (
+                    revision INTEGER PRIMARY KEY CHECK (revision > 0),
+                    approval_ref TEXT UNIQUE NOT NULL REFERENCES budget_approvals(reference)
+                );
                 CREATE TABLE IF NOT EXISTS reservations (
                     key TEXT PRIMARY KEY NOT NULL,
                     reserved_at TEXT NOT NULL,
@@ -273,41 +277,87 @@ class FinanceLedger:
         return totals
 
     def authorize_limits(
-        self, *, initial_cents, first_week_cents, monthly_cents, approval_ref, now
+        self, *, initial_cents, first_week_cents, monthly_cents, approval_ref, now,
+        decision_revision=None,
     ):
-        """Record a verified owner's limit decision. An approval reference is unique."""
+        """Record a verified owner's limit decision.
+
+        A live intake must authenticate the current owner decision and its
+        monotonic revision independently of the observation timestamp. On
+        migration, the first revision must be the verified current decision,
+        not a historical replay. Unversioned callers are legacy offline only;
+        once a revision is recorded no new unversioned decision is accepted.
+        """
         timestamp = self._time(now)
         _reference(approval_ref)
         _cents(initial_cents, maximum=INITIAL_CEILING)
         _cents(first_week_cents, maximum=FIRST_WEEK_CEILING)
         _cents(monthly_cents, maximum=MONTHLY_CEILING)
+        if decision_revision is not None:
+            _cents(decision_revision, minimum=1)
         amounts = (initial_cents, first_week_cents, monthly_cents)
+        conflict = False
         with self._write() as connection:
+            latest = connection.execute(
+                "SELECT MAX(revision) FROM budget_decision_revisions"
+            ).fetchone()[0]
             previous = connection.execute("""
-                SELECT initial_cents, first_week_cents, monthly_cents
-                FROM budget_approvals WHERE reference = ?
+                SELECT a.initial_cents, a.first_week_cents, a.monthly_cents, r.revision
+                FROM budget_approvals a
+                LEFT JOIN budget_decision_revisions r ON r.approval_ref = a.reference
+                WHERE a.reference = ?
             """, (approval_ref,)).fetchone()
             if previous is not None:
-                if tuple(previous) != amounts:
+                if tuple(previous) == (*amounts, decision_revision):
+                    return
+                if latest is not None and decision_revision == latest:
+                    conflict = True
+                else:
                     raise FinanceError("owner approval reference already used")
-                return
-            totals = self._totals(connection)
-            if totals["legacy_expense_allocation_conflict_count"]:
-                raise FinanceError("historical expense allocation conflict requires reconciliation")
-            if totals["unreviewed_overrun_count"]:
-                raise FinanceError("expense overrun requires incident reconciliation; budget remains frozen")
-            if monthly_cents > INITIAL_CEILING and (
-                not totals["verified_cash_break_even"]
-                or totals["capital_at_risk_cents"] != 0
-            ):
-                raise FinanceError("expanded monthly ceiling requires cleared cash break-even and coverage")
-            connection.execute("""
-                INSERT INTO budget_approvals VALUES (?, ?, ?, ?, ?)
-            """, (approval_ref, timestamp, *amounts))
-            connection.execute("""
-                UPDATE budget SET initial_cents = ?, first_week_cents = ?,
-                    monthly_cents = ?, frozen = 0 WHERE singleton = 1
-            """, amounts)
+            elif latest is not None:
+                if decision_revision is None:
+                    raise FinanceError("ordered owner decision revision required")
+                if decision_revision < latest:
+                    raise FinanceError("stale owner decision revision")
+                if decision_revision == latest:
+                    conflict = True
+            elif decision_revision is None:
+                # Legacy-only backdated observation guard, not proof of
+                # authenticated decision order.
+                last_observed = connection.execute(
+                    "SELECT MAX(recorded_at) FROM budget_approvals"
+                ).fetchone()[0]
+                if last_observed is not None and timestamp < last_observed:
+                    raise FinanceError("backdated legacy owner approval")
+            if conflict:
+                # Commit the hold before returning the error to the caller.
+                # Preserve the existing decision and caps; only a newer
+                # verified decision subject to all existing gates can recover.
+                connection.execute("UPDATE budget SET frozen = 1 WHERE singleton = 1")
+            else:
+                totals = self._totals(connection)
+                if totals["legacy_expense_allocation_conflict_count"]:
+                    raise FinanceError("historical expense allocation conflict requires reconciliation")
+                if totals["unreviewed_overrun_count"]:
+                    raise FinanceError("expense overrun requires incident reconciliation; budget remains frozen")
+                if monthly_cents > INITIAL_CEILING and (
+                    not totals["verified_cash_break_even"]
+                    or totals["capital_at_risk_cents"] != 0
+                ):
+                    raise FinanceError("expanded monthly ceiling requires cleared cash break-even and coverage")
+                connection.execute("""
+                    INSERT INTO budget_approvals VALUES (?, ?, ?, ?, ?)
+                """, (approval_ref, timestamp, *amounts))
+                if decision_revision is not None:
+                    connection.execute("""
+                        INSERT INTO budget_decision_revisions VALUES (?, ?)
+                    """, (decision_revision, approval_ref))
+                connection.execute("""
+                    UPDATE budget SET initial_cents = ?, first_week_cents = ?,
+                        monthly_cents = ?, frozen = 0 WHERE singleton = 1
+                """, amounts)
+        if conflict:
+            raise FinanceError("conflicting current owner decision revision; paid work frozen")
 
     def reserve(self, key, cents, *, now):
         """Commit the bounded worst-case cost atomically. Holds do not expire."""
