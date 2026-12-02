@@ -14,10 +14,9 @@ from urllib.request import Request as HTTPRequest, ProxyHandler, build_opener
 
 from aame.qualification import current_evidence
 from aame.video import MAX_OUTPUT_BYTES
-from aame.youtube_dispatch import UploadDispatcher
 from aame.youtube_protocol import Request, begin
 from aame.youtube_shorts import Upload
-from aame.youtube_transport import TransportError, YouTubeTransport, _NoRedirect
+from aame.youtube_transport import TransportError, _NoRedirect
 
 
 SCOPES = (
@@ -96,8 +95,8 @@ def authorize(client_file, output):
     return {"state": "credentials_saved"}
 
 
-def advance(args, *, clock=None, token_factory=refresh_access_token,
-            transport_factory=YouTubeTransport, dispatcher_factory=UploadDispatcher):
+def advance(args, *, clock=None, token_factory=None,
+            transport_factory=None, dispatcher_factory=None):
     """Public entry point: validate locally; no live dispatch until integration."""
     if args.execute:
         raise ValueError("live publication disabled: durable authorization integration required")
@@ -107,13 +106,19 @@ def advance(args, *, clock=None, token_factory=refresh_access_token,
     )
 
 
-def _advance_candidate(args, *, clock=None, token_factory=refresh_access_token,
-                       transport_factory=YouTubeTransport, dispatcher_factory=UploadDispatcher):
+def _advance_candidate(args, *, clock=None, token_factory=None,
+                       transport_factory=None, dispatcher_factory=None):
     """Unreleased transport candidate retained for offline contract testing.
 
-    Not a production entry point. Requires a trusted durable job resolver,
-    independent QA, rights, quota, budget and global stop checks before release.
+    Not a production entry point. Explicit fixture dependencies are required
+    for simulated execution; no real token or transport defaults are supplied.
+    A separate production resolver requires independent QA, rights, quota,
+    budget and global stop checks before release.
     """
+    if args.execute and not all(callable(factory) for factory in (
+        token_factory, transport_factory, dispatcher_factory,
+    )):
+        raise ValueError("offline candidate execution requires explicit fixture dependencies")
     clock = clock or (lambda: datetime.now(timezone.utc))
     approval_bytes = read_file(args.approval, limit=65536, private=True)
     approval = json.loads(approval_bytes)
