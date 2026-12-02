@@ -23,6 +23,43 @@ class FinanceLedgerTest(unittest.TestCase):
             approval_ref=reference, now=now,
         )
 
+    def test_rejected_newer_revision_blocks_delayed_intermediate_authority(self):
+        first = dict(initial_cents=5000, first_week_cents=3000,
+                     monthly_cents=5000, approval_ref="allow",
+                     decision_revision=1, now=LAUNCH)
+        self.ledger.authorize_limits(**first)
+        rejected = dict(first, initial_cents=0, first_week_cents=0,
+                        monthly_cents=30000, approval_ref="blocked-expansion",
+                        decision_revision=3)
+        with self.assertRaisesRegex(FinanceError, "cleared cash break-even"):
+            self.ledger.authorize_limits(**rejected)
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        reopened.authorize_limits(**first)
+        with self.assertRaisesRegex(FinanceError, "stale"):
+            reopened.authorize_limits(**dict(first, approval_ref="delayed", decision_revision=2))
+        with self.assertRaisesRegex(FinanceError, "conflicting current"):
+            reopened.authorize_limits(**rejected)
+        with self.assertRaisesRegex(FinanceError, "revision required"):
+            reopened.authorize_limits(**dict(first, approval_ref="legacy", decision_revision=None))
+        self.assertEqual(reopened.report(now=LAUNCH)["limits"]["monthly_cents"], 5000)
+        self.assertTrue(reopened.report(now=LAUNCH)["paid_work_frozen"])
+        with self.assertRaisesRegex(FinanceError, "frozen"):
+            reopened.reserve("blocked", 1, now=LAUNCH)
+        reopened.authorize_limits(**dict(first, approval_ref="new", decision_revision=4))
+        reopened.reserve("allowed", 1, now=LAUNCH)
+
+    def test_rejected_first_versioned_decision_blocks_legacy_authority(self):
+        self.authorize()
+        with self.assertRaisesRegex(FinanceError, "cleared cash break-even"):
+            self.ledger.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                monthly_cents=30000, approval_ref="blocked", decision_revision=7, now=LAUNCH)
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "revision required"):
+            reopened.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                monthly_cents=5000, approval_ref="legacy", now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "frozen"):
+            reopened.reserve("blocked", 1, now=LAUNCH)
+
     def test_ordered_owner_decision_rejects_delayed_raise_and_legacy_bypass(self):
         later = LAUNCH + timedelta(hours=2)
         self.authorize()
