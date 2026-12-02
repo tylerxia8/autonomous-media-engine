@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from aame.youtube_dispatch import DispatchResult
-from aame.youtube_live import CHANNEL_CHECK, _advance_candidate, advance
-from aame.youtube_transport import Response
+from aame.youtube_dispatch import DispatchResult, UploadDispatcher
+from aame.youtube_live import CHANNEL_CHECK, _advance_candidate, advance, refresh_access_token
+from aame.youtube_transport import Response, YouTubeTransport
 
 
 NOW = datetime(2026, 11, 27, tzinfo=timezone.utc)
@@ -70,6 +70,34 @@ class LiveUploadTest(unittest.TestCase):
         self.token_factory.assert_not_called()
         self.transport_factory.assert_not_called()
         self.dispatcher_factory.assert_not_called()
+
+    def test_candidate_execute_requires_all_fixture_factories(self):
+        self.args.credentials.unlink()
+        fixtures = {
+            "token_factory": self.token_factory,
+            "transport_factory": self.transport_factory,
+            "dispatcher_factory": self.dispatcher_factory,
+        }
+        cases = [{}]
+        cases.extend({k: v for k, v in fixtures.items() if k != missing}
+                     for missing in fixtures)
+        cases.extend({**fixtures, k: v} for k, v in (
+            ("token_factory", refresh_access_token),
+            ("transport_factory", YouTubeTransport),
+            ("dispatcher_factory", UploadDispatcher),
+        ))
+        for factories in cases:
+            with self.subTest(keys=tuple(factories)):
+                with self.assertRaisesRegex(ValueError, "explicit fixture factories"):
+                    _advance_candidate(self.args, clock=lambda: NOW, **factories)
+        self.token_factory.assert_not_called()
+        self.transport_factory.assert_not_called()
+        self.dispatcher_factory.assert_not_called()
+
+    def test_public_dry_run_without_factories(self):
+        self.args.credentials.unlink()
+        self.args.execute = False
+        self.assertEqual(advance(self.args, clock=lambda: NOW)["state"], "dry_run")
 
     def test_dry_run_does_not_read_credentials_or_contact_provider(self):
         self.args.credentials.unlink()
