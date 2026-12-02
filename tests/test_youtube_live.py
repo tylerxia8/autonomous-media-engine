@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from aame.youtube_dispatch import DispatchResult
 from aame.youtube_live import CHANNEL_CHECK, _advance_candidate, advance
@@ -70,6 +70,28 @@ class LiveUploadTest(unittest.TestCase):
         self.token_factory.assert_not_called()
         self.transport_factory.assert_not_called()
         self.dispatcher_factory.assert_not_called()
+
+    def test_internal_execute_requires_all_explicit_fixture_dependencies(self):
+        self.args.credentials.unlink()
+        for kwargs in (
+            {},
+            {"token_factory": self.token_factory},
+            {"token_factory": self.token_factory, "transport_factory": self.transport_factory},
+            {"token_factory": self.token_factory, "transport_factory": self.transport_factory,
+             "dispatcher_factory": False},
+        ):
+            with self.subTest(kwargs=kwargs), patch("aame.youtube_live.read_file") as read:
+                with self.assertRaisesRegex(ValueError, "explicit fixture dependencies"):
+                    _advance_candidate(self.args, clock=lambda: NOW, **kwargs)
+                read.assert_not_called()
+        self.token_factory.assert_not_called()
+        self.transport_factory.assert_not_called()
+        self.dispatcher_factory.assert_not_called()
+
+    def test_dry_run_needs_no_fixture_dependencies(self):
+        self.args.credentials.unlink()
+        self.args.execute = False
+        self.assertEqual(advance(self.args, clock=lambda: NOW)["state"], "dry_run")
 
     def test_dry_run_does_not_read_credentials_or_contact_provider(self):
         self.args.credentials.unlink()
