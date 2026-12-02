@@ -48,6 +48,46 @@ class FinanceLedgerTest(unittest.TestCase):
         reopened.authorize_limits(**dict(first, approval_ref="new", decision_revision=4))
         reopened.reserve("allowed", 1, now=LAUNCH)
 
+    def test_authenticated_over_ceiling_revision_freezes_without_applying_caps(self):
+        first = dict(initial_cents=5000, first_week_cents=3000,
+                     monthly_cents=5000, approval_ref="allow",
+                     decision_revision=1, now=LAUNCH)
+        self.ledger.authorize_limits(**first)
+        # Malformed payloads are not authority observations.
+        for malformed in (True, "30001", -1, 10**13):
+            with self.assertRaisesRegex(FinanceError, "invalid USD cent amount"):
+                self.ledger.authorize_limits(**dict(
+                    first, monthly_cents=malformed, approval_ref="malformed",
+                    decision_revision=9))
+        self.assertFalse(self.ledger.report(now=LAUNCH)["paid_work_frozen"])
+        for revision, field, value in (
+            (3, "monthly_cents", 30001),
+            (4, "initial_cents", 5001),
+            (5, "first_week_cents", 3001),
+        ):
+            with self.assertRaisesRegex(FinanceError, "exceeds hard ceiling"):
+                self.ledger.authorize_limits(**dict(
+                    first, **{field: value}, approval_ref=f"invalid-{revision}",
+                    decision_revision=revision))
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        reopened.authorize_limits(**first)
+        with self.assertRaisesRegex(FinanceError, "stale"):
+            reopened.authorize_limits(**dict(first, approval_ref="delayed",
+                                             decision_revision=2))
+        report = reopened.report(now=LAUNCH)
+        self.assertTrue(report["paid_work_frozen"])
+        self.assertEqual(report["limits"]["monthly_cents"], 5000)
+        self.assertEqual(report["limits"]["initial_cents"], 5000)
+        self.assertEqual(report["limits"]["first_week_cents"], 3000)
+        with self.assertRaisesRegex(FinanceError, "frozen"):
+            reopened.reserve("blocked", 1, now=LAUNCH)
+        with self.assertRaisesRegex(FinanceError, "reference already used"):
+            reopened.authorize_limits(**dict(first, approval_ref="invalid-5",
+                                             decision_revision=6))
+        reopened.authorize_limits(**dict(first, approval_ref="fresh",
+                                         decision_revision=7))
+        reopened.reserve("allowed", 1, now=LAUNCH)
+
     def test_rejected_reference_cannot_authorize_a_newer_revision(self):
         import sqlite3
         first = dict(initial_cents=5000, first_week_cents=3000,
