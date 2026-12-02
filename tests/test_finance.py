@@ -500,5 +500,56 @@ class FinanceLedgerTest(unittest.TestCase):
         self.assertEqual(self.ledger.report(now=LAUNCH)["expenses_cents"], 1700)
         self.assertEqual(self.ledger.report(now=LAUNCH)["unreviewed_overrun_count"], 1)
 
+    def test_late_expense_cross_period_commitment_cohort_and_cash(self):
+        self.authorize()
+        self.ledger.reserve("original", 100, now=LAUNCH)
+        self.ledger.resolve("original", expense_cents=100, now=LAUNCH,
+                            evidence="original-paid")
+        self.ledger.reserve("other", 2900, now=LAUNCH)
+        later = LAUNCH + timedelta(hours=169)
+        self.ledger.record_late_expense("original", "late", incremental_cents=1500,
+                                        now=later, evidence="late-accrual")
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        paid_at = later + timedelta(hours=1)
+        reopened.record_late_expense("original", "late", incremental_cents=1500,
+                                     now=paid_at, evidence="late-accrual")
+        report = reopened.report(now=paid_at)
+        self.assertEqual(report["first_week_exposure_cents"], 4500)
+        self.assertEqual(report["first_week_observation_cohort_exposure_cents"], 3000)
+        self.assertEqual(report["monthly_commitment_cohort_exposure_cents"],
+                         {"2026-11": 4500})
+        self.assertEqual(report["monthly_exposure_cents"], 4400)
+        self.assertEqual(report["expenses_cents"], 1600)
+        self.assertEqual(report["cash_paid_cents"], 100)
+        self.assertTrue(report["paid_work_frozen"])
+        week = reopened.trailing_week(now=paid_at)
+        self.assertEqual(week["expenses_cents"], 1500)
+        self.assertEqual(week["net_cash_cents"], 0)
+        reopened.pay_expense("late", now=paid_at, evidence="late-paid")
+        reopened.pay_expense("late", now=paid_at, evidence="late-paid")
+        report = reopened.report(now=paid_at)
+        self.assertEqual(report["first_week_exposure_cents"], 4500)
+        self.assertEqual(report["monthly_commitment_cohort_exposure_cents"],
+                         {"2026-11": 4500})
+        self.assertEqual(report["monthly_exposure_cents"], 4400)
+        self.assertEqual(report["expenses_cents"], 1600)
+        self.assertEqual(report["cash_paid_cents"], 1600)
+        self.assertTrue(report["paid_work_frozen"])
+        self.assertFalse(report["verified_cash_break_even"])
+        self.assertEqual(reopened.trailing_week(now=paid_at)["net_cash_cents"], -1500)
+        with reopened._write() as connection:
+            row = connection.execute(
+                "SELECT reserved_at, resolved_at, paid_at FROM reservations WHERE key = 'late'"
+            ).fetchone()
+            self.assertEqual(tuple(row), (
+                later.isoformat(timespec="microseconds"),
+                later.isoformat(timespec="microseconds"),
+                paid_at.isoformat(timespec="microseconds")))
+            original = connection.execute(
+                "SELECT reserved_at, resolved_at, paid_at FROM reservations WHERE key = 'original'"
+            ).fetchone()
+            self.assertEqual(tuple(original), (LAUNCH.isoformat(timespec="microseconds"),) * 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -223,10 +223,35 @@ class FinanceLedger:
 
     @staticmethod
     def _week_exposure(connection, week_end):
+        # A late incremental liability belongs to its original commitment
+        # cohort, without changing its actual observation or payment time.
+        return connection.execute("""
+            SELECT COALESCE(SUM(COALESCE(r.expense_cents, r.reserved_cents)), 0)
+            FROM reservations r
+            LEFT JOIN late_expense_links l ON l.reservation_key = r.key
+            LEFT JOIN reservations parent ON parent.key = l.original_key
+            WHERE COALESCE(parent.reserved_at, r.reserved_at) < ?
+        """, (week_end,)).fetchone()[0]
+
+    @staticmethod
+    def _week_observed_exposure(connection, week_end):
         return connection.execute("""
             SELECT COALESCE(SUM(COALESCE(expense_cents, reserved_cents)), 0)
             FROM reservations WHERE reserved_at < ?
         """, (week_end,)).fetchone()[0]
+
+    @staticmethod
+    def _monthly_commitment_cohorts(connection):
+        # Diagnostic allocation by original commitment month, not the
+        # monthly budget gate (which also includes carryover and payments).
+        return dict(connection.execute("""
+            SELECT substr(COALESCE(parent.reserved_at, r.reserved_at), 1, 7),
+                   SUM(COALESCE(r.expense_cents, r.reserved_cents))
+            FROM reservations r
+            LEFT JOIN late_expense_links l ON l.reservation_key = r.key
+            LEFT JOIN reservations parent ON parent.key = l.original_key
+            GROUP BY 1 ORDER BY 1
+        """).fetchall())
 
     @staticmethod
     def _month_exposure(connection, month):
@@ -680,7 +705,12 @@ class FinanceLedger:
                     or (policy["monthly_cents"] > INITIAL_CEILING
                         and not self._totals(connection)["verified_cash_break_even"])
                 ),
+                # First-week cap uses the original commitment cohort.
                 "first_week_exposure_cents": self._week_exposure(connection, self.week_end),
+                "first_week_observation_cohort_exposure_cents": self._week_observed_exposure(
+                    connection, self.week_end),
+                "monthly_commitment_cohort_exposure_cents": self._monthly_commitment_cohorts(
+                    connection),
                 "monthly_exposure_cents": self._month_exposure(connection, timestamp[:7]),
                 "limits": {
                     "initial_cents": policy["initial_cents"],
