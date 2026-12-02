@@ -23,6 +23,68 @@ class FinanceLedgerTest(unittest.TestCase):
             approval_ref=reference, now=now,
         )
 
+    def test_ordered_owner_decision_rejects_delayed_raise_and_legacy_bypass(self):
+        later = LAUNCH + timedelta(hours=2)
+        self.authorize()
+        self.ledger.authorize_limits(initial_cents=0, first_week_cents=0,
+            monthly_cents=0, approval_ref="stop", decision_revision=2, now=later)
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        # The older decision arrives later, so receipt time cannot order it.
+        for revision, message in ((1, "stale"), (None, "revision required")):
+            with self.assertRaisesRegex(FinanceError, message):
+                reopened.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                    monthly_cents=5000, approval_ref="delayed", decision_revision=revision,
+                    now=later + timedelta(hours=1))
+        self.authorize()  # exact legacy replay is nonmutating
+        reopened.authorize_limits(initial_cents=0, first_week_cents=0,
+            monthly_cents=0, approval_ref="stop", decision_revision=2, now=later)
+        self.assertEqual(reopened.report(now=later)["limits"]["monthly_cents"], 0)
+        with self.assertRaises(FinanceError):
+            reopened.reserve("blocked", 1, now=later)
+
+    def test_conflicting_current_revision_freezes_and_replay_does_not_clear(self):
+        kwargs = dict(initial_cents=5000, first_week_cents=3000, monthly_cents=5000,
+                      approval_ref="allow", decision_revision=1, now=LAUNCH)
+        self.ledger.authorize_limits(**kwargs)
+        with self.assertRaisesRegex(FinanceError, "conflicting current"):
+            self.ledger.authorize_limits(initial_cents=0, first_week_cents=0,
+                monthly_cents=0, approval_ref="ambiguous-stop", decision_revision=1,
+                now=LAUNCH)
+        reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+        reopened.authorize_limits(**kwargs)
+        self.assertTrue(reopened.report(now=LAUNCH)["paid_work_frozen"])
+        with self.assertRaisesRegex(FinanceError, "frozen"):
+            reopened.reserve("blocked", 1, now=LAUNCH)
+        reopened.authorize_limits(**dict(kwargs, approval_ref="resolved", decision_revision=2))
+        reopened.reserve("new", 1, now=LAUNCH)
+
+    def test_ordered_stop_serializes_with_stale_raise_and_reservation(self):
+        self.ledger.authorize_limits(initial_cents=0, first_week_cents=0,
+            monthly_cents=0, approval_ref="stop", decision_revision=2, now=LAUNCH)
+
+        def attempt(index):
+            reopened = FinanceLedger(self.path, launch_at=LAUNCH)
+            if index % 2:
+                with self.assertRaisesRegex(FinanceError, "stale"):
+                    reopened.authorize_limits(initial_cents=5000, first_week_cents=3000,
+                        monthly_cents=5000, approval_ref="older", decision_revision=1,
+                        now=LAUNCH)
+            else:
+                with self.assertRaises(FinanceError):
+                    reopened.reserve(f"blocked-{index}", 1, now=LAUNCH)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(attempt, range(8)))
+        self.assertEqual(self.ledger.report(now=LAUNCH)["reserved_cents"], 0)
+        self.assertEqual(self.ledger.report(now=LAUNCH)["limits"]["monthly_cents"], 0)
+
+    def test_backdated_legacy_approval_rejected(self):
+        self.ledger.authorize_limits(initial_cents=0, first_week_cents=0,
+            monthly_cents=0, approval_ref="stop", now=LAUNCH + timedelta(hours=2))
+        with self.assertRaisesRegex(FinanceError, "backdated"):
+            self.authorize()
+        self.assertEqual(self.ledger.report(now=LAUNCH)["limits"]["monthly_cents"], 0)
+
     def test_default_denies_paid_work_and_mock_reservations_replay(self):
         with self.assertRaisesRegex(FinanceError, "initial risk"):
             self.ledger.reserve("paid", 1, now=LAUNCH)
